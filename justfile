@@ -2,7 +2,7 @@
 #
 #   just                 # this list, with examples
 #   just build           # the default variant
-#   just build-all       # both variants
+#   just build-all       # every variant
 #   just flash debug && just log debug
 #
 # Dependencies (Kvasir SDK, chip_atsamd21, kvasir_devices) used to be git
@@ -14,9 +14,8 @@
 # build/_deps; the justfile's own tools (fw.py, tidy.py) then come from a
 # shallow SDK clone in .kvasir_sdk/ (see kvasir_root below).
 #
-# Two variants only, debug and release (kvasir_executable_variants VARIANTS debug release in CMakeLists.txt; debug is not
-# in ALL, build-all names both), so there is no release_log
-# and no sanitize.
+# Three variants, debug, release and sanitize (kvasir_executable_variants VARIANTS in CMakeLists.txt; debug is not in
+# ALL, build-all names all three), so there is no release_log.
 #
 # Target is an ATSAMD21G17L: 128 KiB flash, 16 KiB RAM.
 #
@@ -56,9 +55,9 @@ fw := shell('[ -f "$1/tools/fw.py" ] || [ "$1" != "$2" ] || git clone --quiet --
 chip_root := env('CHIP_ROOT', tree / 'chip_atsamd21')
 devices_root := env('KVASIR_DEVICES_ROOT', tree / 'kvasir_devices')
 
-probe := env('JLINK_PROBE', '')
+probe := ""
 
-variants := "debug release"
+variants := "debug release sanitize"
 default_variant := "debug"
 
 # This list, with examples. `just` on its own.
@@ -67,11 +66,11 @@ default:
     @echo ""
     @echo "EXAMPLES"
     @echo "  just build                       {{ default_variant }}, incremental"
-    @echo "  just build-all                   both variants"
+    @echo "  just build-all                   every variant"
     @echo "  just flash debug                 build it, then write it to the board"
     @echo "  just log debug                   uc_log_printer on that image"
     @echo ""
-    @echo "VARIANTS  {{ variants }}   (no release_log, no sanitize here)"
+    @echo "VARIANTS  {{ variants }}   (no release_log here)"
     @echo "PATHS     KVASIR_ROOT  {{ kvasir_root }}"
     @echo "          CHIP_ROOT    {{ chip_root }}"
     @echo "          DEVICES_ROOT {{ devices_root }}"
@@ -93,9 +92,10 @@ configure: guard
     # build.ninja, not CMakeCache.txt: an interrupted configure leaves a cache and no build files.
     if [ -f "{{ build_dir }}/build.ninja" ]; then exit 0; fi
     # All three roots or none: a half-filled set would mix a sibling SDK with
-    # freshly cloned masters of the other two.
+    # freshly cloned masters of the other two; the tools clone in .kvasir_sdk/
+    # has no submodules and never goes to CMake.
     roots=()
-    if [ -d "{{ kvasir_root }}" ] && [ -d "{{ chip_root }}" ] && [ -d "{{ devices_root }}" ]; then
+    if [ "{{ kvasir_root }}" != "{{ root }}/.kvasir_sdk" ] && [ -d "{{ chip_root }}" ] && [ -d "{{ devices_root }}" ]; then
         roots=(-DKVASIR_ROOT="{{ kvasir_root }}"
                -DCHIP_ROOT="{{ chip_root }}"
                -DKVASIR_DEVICES_ROOT="{{ devices_root }}")
@@ -117,20 +117,26 @@ reconfigure: clean configure
 build variant=default_variant: configure
     cmake --build "{{ build_dir }}" --target {{ variant }}
 
-# Build both variants. Silence is the pass condition - a warning is a failure.
+# Build every variant. Silence is the pass condition - a warning is a failure.
 build-all: configure
-    @python3 -B "{{ fw }}" build-all --tree "{{ build_dir }}" --ok "both variants built warning-free" -- {{ variants }}
+    @python3 -B "{{ fw }}" build-all --tree "{{ build_dir }}" --ok "every variant built warning-free" -- {{ variants }}
+
+# Which J-Link the board is on, asked before anything touches it (Kvasir_SDK/tools/fw.py): `just probe=<nickname or
+# serial> ...` puts the tree on it, and there it stays; no name anywhere is refused
+[private]
+_jlink: configure
+    @python3 -B "{{ fw }}" jlink --tree "{{ build_dir }}" --want '{{ probe }}'
 
 # Build a variant and write it to the board over J-Link
-flash variant=default_variant: configure
+flash variant=default_variant: _jlink
     cmake --build "{{ build_dir }}" --target flash_{{ variant }}
 
 # Run uc_log_printer against a variant's log
-log variant=default_variant: configure
+log variant=default_variant: _jlink
     cmake --build "{{ build_dir }}" --target log_{{ variant }}
 
 # Reset the board through the probe
-reset: configure
+reset: _jlink
     cmake --build "{{ build_dir }}" --target reset
 
 # Attach to the board through the probe without resetting it
@@ -151,6 +157,11 @@ clean-all:
 
 # --- the remote (tui/, src/remote/) ------------------------------------------
 
+# The host trees (tests/, tui/) build as CI does: Release with its asserts (-O3, no NDEBUG; their CMakeLists' default,
+# spelled out). A tree configured otherwise before (Debug, or Release with NDEBUG) is switched in place, once.
+release_with_asserts := "-DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS_RELEASE=-O3"
+ra_in_place := 'grep -qxF CMAKE_BUILD_TYPE:STRING=Release "$dir/CMakeCache.txt" && grep -qxF CMAKE_CXX_FLAGS_RELEASE:STRING=-O3 "$dir/CMakeCache.txt" || cmake "$dir" ' + release_with_asserts + ' > /dev/null'
+
 # The host tests (tests/): the remote protocol, its command handler and ranges, the tui's model and graphs
 test:
     #!/usr/bin/env bash
@@ -159,10 +170,14 @@ test:
     if [ ! -f "$dir/CMakeCache.txt" ]; then
         hints=()
         [ -d "{{ root }}/build/_deps/glaze-src" ] && hints+=("-DFETCHCONTENT_SOURCE_DIR_GLAZE={{ root }}/build/_deps/glaze-src")
-        cmake -S "{{ root }}/tests" -B "$dir" -G Ninja -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_COMPILE_WARNING_AS_ERROR=ON "${hints[@]}"
+        [ -d "{{ root }}/build/_deps/mp-units-src" ] && hints+=("-DFETCHCONTENT_SOURCE_DIR_MP-UNITS={{ root }}/build/_deps/mp-units-src")
+        cmake -S "{{ root }}/tests" -B "$dir" -G Ninja -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_COMPILE_WARNING_AS_ERROR=ON \
+            {{ release_with_asserts }} "${hints[@]}"
+    else
+        {{ ra_in_place }}
     fi
     cmake --build "$dir"
-    ctest --test-dir "$dir" --output-on-failure
+    ctest --test-dir "$dir" --output-on-failure -j{{ num_cpus() }}
 
 # Builds tui/ into build_tui/ on first use (with the glaze the firmware build has already fetched; RTXUI is fetched
 # into build_tui itself), then connects to the duplex socket `just log` opens (build/rtt_log/<target>/duplex.0.sock,
@@ -180,7 +195,7 @@ fake sock="/tmp/jbc_fake.sock" *args="": _tui-build
 
 # The tui's end-to-end test: jbc_tui --dump and --render against jbc_fake
 tui-test: _tui-build
-    ctest --test-dir "{{ root }}/build_tui" --output-on-failure
+    ctest --test-dir "{{ root }}/build_tui" --output-on-failure -j{{ num_cpus() }}
 
 [private]
 _tui-build:
@@ -190,7 +205,10 @@ _tui-build:
     if [ ! -f "$dir/build.ninja" ]; then
         hints=()
         [ -d "{{ root }}/build/_deps/glaze-src" ] && hints+=("-DFETCHCONTENT_SOURCE_DIR_GLAZE={{ root }}/build/_deps/glaze-src")
-        env CXX=clang++ cmake -S "{{ root }}/tui" -B "$dir" -G Ninja -DCMAKE_BUILD_TYPE=Release "${hints[@]}"
+        [ -d "{{ root }}/build/_deps/mp-units-src" ] && hints+=("-DFETCHCONTENT_SOURCE_DIR_MP-UNITS={{ root }}/build/_deps/mp-units-src")
+        env CXX=clang++ cmake -S "{{ root }}/tui" -B "$dir" -G Ninja {{ release_with_asserts }} "${hints[@]}"
+    else
+        {{ ra_in_place }}
     fi
     cmake --build "$dir"
 

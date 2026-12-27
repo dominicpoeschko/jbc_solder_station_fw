@@ -7,53 +7,54 @@
 
 #include <chip/Fuses.hpp>
 #include <kvasir/Hal/Uart.hpp>
+#include <kvasir/Runtime/AnnouncedReset.hpp>
 
 namespace HW {
 static constexpr auto crystalSpeed   = 8'000'000;
-static constexpr auto WDTClockDivide = 32;   // OSCULP32K down to the 1.024 kHz the WDT counts
+static constexpr auto wdtClockDivide = 32;   // OSCULP32K down to the 1.024 kHz the WDT counts
 
 using ComBackend = uc_log::ComBackend<uc_log::Tag::User>;
 
 namespace Pin {
     using a2           = decltype(makePinLocation(Kvasir::Io::portA, Kvasir::Io::pin2));
-    using tip3TcSw2    = decltype(makePinLocation(Kvasir::Io::portA, Kvasir::Io::pin3));
-    using vRef         = decltype(makePinLocation(Kvasir::Io::portA, Kvasir::Io::pin4));
-    using sleepSw      = decltype(makePinLocation(Kvasir::Io::portA, Kvasir::Io::pin5));
-    using tip3Sw1      = decltype(makePinLocation(Kvasir::Io::portA, Kvasir::Io::pin6));
-    using tip3Sw2      = decltype(makePinLocation(Kvasir::Io::portA, Kvasir::Io::pin7));
-    using tip2Sw       = decltype(makePinLocation(Kvasir::Io::portA, Kvasir::Io::pin8));
-    using tip1Sw       = decltype(makePinLocation(Kvasir::Io::portA, Kvasir::Io::pin9));
-    using tipComSw     = decltype(makePinLocation(Kvasir::Io::portA, Kvasir::Io::pin10));
+    using Tip3TcSw2    = decltype(makePinLocation(Kvasir::Io::portA, Kvasir::Io::pin3));
+    using VRef         = decltype(makePinLocation(Kvasir::Io::portA, Kvasir::Io::pin4));
+    using SleepSw      = decltype(makePinLocation(Kvasir::Io::portA, Kvasir::Io::pin5));
+    using Tip3Sw1      = decltype(makePinLocation(Kvasir::Io::portA, Kvasir::Io::pin6));
+    using Tip3Sw2      = decltype(makePinLocation(Kvasir::Io::portA, Kvasir::Io::pin7));
+    using Tip2Sw       = decltype(makePinLocation(Kvasir::Io::portA, Kvasir::Io::pin8));
+    using Tip1Sw       = decltype(makePinLocation(Kvasir::Io::portA, Kvasir::Io::pin9));
+    using TipComSw     = decltype(makePinLocation(Kvasir::Io::portA, Kvasir::Io::pin10));
     using select_24_48 = decltype(makePinLocation(Kvasir::Io::portA, Kvasir::Io::pin11));
-    using zeroCross    = decltype(makePinLocation(Kvasir::Io::portA, Kvasir::Io::pin12));
-    using rotarySw     = decltype(makePinLocation(Kvasir::Io::portA, Kvasir::Io::pin13));
-    using xIn          = decltype(makePinLocation(Kvasir::Io::portA, Kvasir::Io::pin14));
-    using xOut         = decltype(makePinLocation(Kvasir::Io::portA, Kvasir::Io::pin15));
-    using rotaryB      = decltype(makePinLocation(Kvasir::Io::portA, Kvasir::Io::pin16));
-    using rotaryA      = decltype(makePinLocation(Kvasir::Io::portA, Kvasir::Io::pin17));
-    using debugTx      = decltype(makePinLocation(Kvasir::Io::portA, Kvasir::Io::pin18));
-    using debugRx      = decltype(makePinLocation(Kvasir::Io::portA, Kvasir::Io::pin19));
-    using tip3Sleep    = decltype(makePinLocation(Kvasir::Io::portA, Kvasir::Io::pin20));
+    using ZeroCross    = decltype(makePinLocation(Kvasir::Io::portA, Kvasir::Io::pin12));
+    using RotarySw     = decltype(makePinLocation(Kvasir::Io::portA, Kvasir::Io::pin13));
+    using XIn          = decltype(makePinLocation(Kvasir::Io::portA, Kvasir::Io::pin14));
+    using XOut         = decltype(makePinLocation(Kvasir::Io::portA, Kvasir::Io::pin15));
+    using RotaryB      = decltype(makePinLocation(Kvasir::Io::portA, Kvasir::Io::pin16));
+    using RotaryA      = decltype(makePinLocation(Kvasir::Io::portA, Kvasir::Io::pin17));
+    using DebugTx      = decltype(makePinLocation(Kvasir::Io::portA, Kvasir::Io::pin18));
+    using DebugRx      = decltype(makePinLocation(Kvasir::Io::portA, Kvasir::Io::pin19));
+    using Tip3Sleep    = decltype(makePinLocation(Kvasir::Io::portA, Kvasir::Io::pin20));
     using piezo        = decltype(makePinLocation(Kvasir::Io::portA, Kvasir::Io::pin21));
     using Sda          = decltype(makePinLocation(Kvasir::Io::portA, Kvasir::Io::pin22));
     using Scl          = decltype(makePinLocation(Kvasir::Io::portA, Kvasir::Io::pin23));
     using a24          = decltype(makePinLocation(Kvasir::Io::portA, Kvasir::Io::pin24));
     using a25          = decltype(makePinLocation(Kvasir::Io::portA, Kvasir::Io::pin25));
-    using tip3Remove   = decltype(makePinLocation(Kvasir::Io::portA, Kvasir::Io::pin27));
-    using tip2Sleep    = decltype(makePinLocation(Kvasir::Io::portA, Kvasir::Io::pin28));
-    using swClk        = decltype(makePinLocation(Kvasir::Io::portA, Kvasir::Io::pin30));
-    using swDio        = decltype(makePinLocation(Kvasir::Io::portA, Kvasir::Io::pin31));
+    using Tip3Remove   = decltype(makePinLocation(Kvasir::Io::portA, Kvasir::Io::pin27));
+    using Tip2Sleep    = decltype(makePinLocation(Kvasir::Io::portA, Kvasir::Io::pin28));
+    using SwClk        = decltype(makePinLocation(Kvasir::Io::portA, Kvasir::Io::pin30));
+    using SwDio        = decltype(makePinLocation(Kvasir::Io::portA, Kvasir::Io::pin31));
 
-    using tip2Remove   = decltype(makePinLocation(Kvasir::Io::portB, Kvasir::Io::pin0));
-    using tip1Sleep    = decltype(makePinLocation(Kvasir::Io::portB, Kvasir::Io::pin1));
-    using tip1Remove   = decltype(makePinLocation(Kvasir::Io::portB, Kvasir::Io::pin2));
-    using tip3TcSw1    = decltype(makePinLocation(Kvasir::Io::portB, Kvasir::Io::pin3));
-    using tip2TcSw     = decltype(makePinLocation(Kvasir::Io::portB, Kvasir::Io::pin4));
-    using tip1TcSw     = decltype(makePinLocation(Kvasir::Io::portB, Kvasir::Io::pin5));
-    using tempSense    = decltype(makePinLocation(Kvasir::Io::portB, Kvasir::Io::pin8));   // AIN[2]
-    using currentSense = decltype(makePinLocation(Kvasir::Io::portB, Kvasir::Io::pin9));   // AIN[3]
+    using Tip2Remove   = decltype(makePinLocation(Kvasir::Io::portB, Kvasir::Io::pin0));
+    using Tip1Sleep    = decltype(makePinLocation(Kvasir::Io::portB, Kvasir::Io::pin1));
+    using Tip1Remove   = decltype(makePinLocation(Kvasir::Io::portB, Kvasir::Io::pin2));
+    using Tip3TcSw1    = decltype(makePinLocation(Kvasir::Io::portB, Kvasir::Io::pin3));
+    using Tip2TcSw     = decltype(makePinLocation(Kvasir::Io::portB, Kvasir::Io::pin4));
+    using Tip1TcSw     = decltype(makePinLocation(Kvasir::Io::portB, Kvasir::Io::pin5));
+    using TempSense    = decltype(makePinLocation(Kvasir::Io::portB, Kvasir::Io::pin8));   // AIN[2]
+    using CurrentSense = decltype(makePinLocation(Kvasir::Io::portB, Kvasir::Io::pin9));   // AIN[3]
     using b10          = decltype(makePinLocation(Kvasir::Io::portB, Kvasir::Io::pin10));
-    using trafoTemp    = decltype(makePinLocation(Kvasir::Io::portB, Kvasir::Io::pin11));
+    using TrafoTemp    = decltype(makePinLocation(Kvasir::Io::portB, Kvasir::Io::pin11));
 }   // namespace Pin
 
 struct ClockSettings {
@@ -104,12 +105,14 @@ struct ClockSettings {
     static void peripheryClockInit() {
         using namespace Kvasir::GCLK;
         apply(GenericClockGenerator<3, GeneratorSource::fdpll, 32>::enable(),   // 1.5 MHz
-              GenericClockGenerator<4, GeneratorSource::osculp32k, WDTClockDivide>::enable(),
+              GenericClockGenerator<4, GeneratorSource::osculp32k, wdtClockDivide>::enable(),
               Kvasir::Register::sequencePoint,
               PeripheralChannelController<0, Peripheral::sercom1_core>::enable(),
               PeripheralChannelController<0, Peripheral::eic>::enable(),
               PeripheralChannelController<0, Peripheral::adc>::enable(),
               PeripheralChannelController<0, Peripheral::evsys_0>::enable(),
+              // the half-cycle timer (HalfCycleTimer.hpp), 48 MHz
+              PeripheralChannelController<0, Peripheral::tc4_tc5>::enable(),
               PeripheralChannelController<3, Peripheral::sercom3_core>::enable(),
               PeripheralChannelController<4, Peripheral::wdt>::enable());
     }
@@ -121,8 +124,8 @@ struct ClockSettings {
 struct DebugUartConfig {
     static constexpr auto clockSpeed    = clockSpeedValue;   // claims ClkSercomCore<1> at this rate
     static constexpr auto instance      = 1;
-    static constexpr auto txPinLocation = Pin::debugTx{};
-    static constexpr auto rxPinLocation = Pin::debugRx{};
+    static constexpr auto txPinLocation = Pin::DebugTx{};
+    static constexpr auto rxPinLocation = Pin::DebugRx{};
     static constexpr auto baudRate      = 115'200;
     static constexpr auto dataBits      = Kvasir::Hal::Uart::DataBits::bits8;
     static constexpr auto parity        = Kvasir::Hal::Uart::Parity::none;
@@ -145,7 +148,7 @@ struct I2CConfig {
 /// OSCULP32K, 2 s is CONFIG.PER 0x8 (2048 cycles). The heater runs from the ADC interrupt, so a main loop
 /// that stops turning does not stop it: the reset does (the pins are inputs again).
 struct WatchdogConfig {
-    static constexpr auto clockSpeed  = 32'768 / WDTClockDivide;
+    static constexpr auto clockSpeed  = 32'768 / wdtClockDivide;
     static constexpr auto overrunTime = std::chrono::seconds{2};
 };
 
@@ -169,48 +172,50 @@ constexpr Kvasir::Fuses::FuseBits fuseBits() {
     return sollFuseBits;
 }
 
-template<bool on>
+template<bool On>
 constexpr auto heat() {
-    if constexpr(on) {
-        return list(set(Pin::tipComSw{}), set(Pin::b10{}));
+    if constexpr(On) {
+        return list(set(Pin::TipComSw{}), set(Pin::b10{}));
         //return list(clear(Pin::tipComSw{}), clear(Pin::b10{}));
         //return list(clear(Pin::tipComSw{}));
     } else {
-        return list(clear(Pin::tipComSw{}), clear(Pin::b10{}));
+        return list(clear(Pin::TipComSw{}), clear(Pin::b10{}));
         //return list(clear(Pin::tipComSw{}));
     }
 }
 
 struct PinConfig {
-    static constexpr auto initStepPinConfig
-      = list(makeInput(HW::Pin::tip1Sleep{}),
-             makeInput(HW::Pin::tip1Remove{}),
-             makeInput(HW::Pin::tip2Sleep{}),
-             makeInput(HW::Pin::tip2Remove{}),
-             makeInput(HW::Pin::tip3Sleep{}),
-             makeInput(HW::Pin::tip3Remove{}),
-             makeOutput(HW::Pin::tip1Sw{}),
-             makeOutput(HW::Pin::tip2Sw{}),
-             makeOutput(HW::Pin::tip3Sw1{}),
-             makeOutput(HW::Pin::tip3Sw2{}),
-             makeOutput(HW::Pin::tipComSw{}),
-             makeOutput(HW::Pin::select_24_48{}),
-             makeOutput(HW::Pin::sleepSw{}),
-             makeOutput(HW::Pin::tip1TcSw{}),
-             makeOutput(HW::Pin::tip2TcSw{}),
-             makeOutput(HW::Pin::tip3TcSw1{}),
-             makeOutput(HW::Pin::tip3TcSw2{}),
-             makeOutput(HW::Pin::a2{}),
-             makeOutput(HW::Pin::b10{}),
-             action(Kvasir::Io::Action::PinFunction<1>{}, HW::Pin::vRef{}),
-             action(Kvasir::Io::Action::PinFunction<1>{}, HW::Pin::tempSense{}),
-             action(Kvasir::Io::Action::PinFunction<1>{}, HW::Pin::currentSense{}),
-             //makeOutput(HW::Pin::piezo{})
+    static constexpr auto initStepPinConfig = list(
+      makeInput(HW::Pin::Tip1Sleep{}),
+      makeInput(HW::Pin::Tip1Remove{}),
+      makeInput(HW::Pin::Tip2Sleep{}),
+      makeInput(HW::Pin::Tip2Remove{}),
+      makeInput(HW::Pin::Tip3Sleep{}),
+      makeInput(HW::Pin::Tip3Remove{}),
+      makeOutputInitHigh(HW::Pin::Tip1Sw{}),
+      makeOutput(HW::Pin::Tip2Sw{}),
+      makeOutput(HW::Pin::Tip3Sw1{}),
+      makeOutput(HW::Pin::Tip3Sw2{}),
+      makeOutput(HW::Pin::TipComSw{}),
+      makeOutput(HW::Pin::select_24_48{}),
+      makeOutput(HW::Pin::SleepSw{}),
+      makeOutputInitHigh(HW::Pin::Tip1TcSw{}),
+      makeOutput(HW::Pin::Tip2TcSw{}),
+      makeOutput(HW::Pin::Tip3TcSw1{}),
+      makeOutput(HW::Pin::Tip3TcSw2{}),
+      makeOutput(HW::Pin::a2{}),
+      makeOutput(HW::Pin::b10{}),
+      action(Kvasir::Io::Action::PinFunction<1>{}, HW::Pin::VRef{}),
+      action(Kvasir::Io::Action::PinFunction<1>{}, HW::Pin::TempSense{}),
+      action(Kvasir::Io::Action::PinFunction<1>{}, HW::Pin::CurrentSense{}),
+      //makeOutput(HW::Pin::piezo{})
 
-             set(HW::Pin::tip1TcSw{}),
-             clear(HW::Pin::sleepSw{}),
-             //set(HW::Pin::sleepSw{}),
-             set(HW::Pin::tip1Sw{}));
+      // Tip 1 selected from the start - its switch and its thermocouple switch high through
+      // makeOutputInitHigh: a set() of a pin in this same list does not work since SAM makeOutput writes
+      // OUTCLR (chip_atsam_common b6d5ae5, 2026-10-27) - one list goes out highest address first, OUTSET (+0x18)
+      // before OUTCLR (+0x14), so the pin ended LOW. Tip1TcSw (PB5, ADG734 TC+ of tip 1) was low from every boot
+      // until 2026-11-07: the amplifier never saw the thermocouple (read back with ForceOutputs' pins).
+      clear(HW::Pin::SleepSw{}));
     // apply(clear(HW::Pin::tip2TcSw{}));
     // apply(set(HW::Pin::select_24_48{}));
 
@@ -220,22 +225,28 @@ struct PinConfig {
     // (D21 DS 16.8.9 APBBMASK, reset 0x7F).
     static void safeState() {
         apply(clear(HW::Pin::b10{}),
-              clear(HW::Pin::tip1Sw{}),
-              clear(HW::Pin::tip2Sw{}),
-              clear(HW::Pin::tip3Sw1{}),
-              clear(HW::Pin::tip3Sw2{}),
-              clear(HW::Pin::tipComSw{}),
-              clear(HW::Pin::tip1TcSw{}),
-              clear(HW::Pin::tip2TcSw{}),
-              clear(HW::Pin::tip3TcSw1{}),
-              clear(HW::Pin::tip3TcSw2{}),
-              clear(HW::Pin::sleepSw{}),
+              clear(HW::Pin::Tip1Sw{}),
+              clear(HW::Pin::Tip2Sw{}),
+              clear(HW::Pin::Tip3Sw1{}),
+              clear(HW::Pin::Tip3Sw2{}),
+              clear(HW::Pin::TipComSw{}),
+              clear(HW::Pin::Tip1TcSw{}),
+              clear(HW::Pin::Tip2TcSw{}),
+              clear(HW::Pin::Tip3TcSw1{}),
+              clear(HW::Pin::Tip3TcSw2{}),
+              clear(HW::Pin::SleepSw{}),
               clear(HW::Pin::piezo{}),
               clear(HW::Pin::select_24_48{}),
-              clear(HW::Pin::trafoTemp{}));
+              clear(HW::Pin::TrafoTemp{}));
     }
 
     using Extends = Kvasir::Startup::Extend<Kvasir::Hook::SafeState, &safeState>;
 };
 
 }   // namespace HW
+
+// fed while an announced reset waits for the log printer (kvasir/Runtime/AnnouncedReset.hpp)
+template<>
+struct Kvasir::AnnouncedReset::WatchdogFor<Kvasir::Tag::User> {
+    using type = ::HW::Watchdog;
+};

@@ -17,8 +17,9 @@ template<typename Clock, typename ZCpin, int EicPriority>
 struct ZeroCrossDectecor {
     static constexpr std::size_t averages = 64;
 
-    static inline std::atomic<typename Clock::time_point> nextCrossing{};
-    static inline std::atomic<typename Clock::time_point> nextPeak{};
+    /// How long the half-cycle that began at the last crossing will last: the average of the edges of its kind
+    /// (Temp schedules its half-cycle timer with it).
+    static inline std::atomic<typename Clock::duration> nextHalf{std::chrono::milliseconds{10}};
 
     static inline bool                       edge{false};
     static inline typename Clock::duration   avgE1{std::chrono::milliseconds{10}};
@@ -26,22 +27,47 @@ struct ZeroCrossDectecor {
     static inline std::size_t                currentAverages{};
     static inline typename Clock::time_point lastCrossing{};
 
+    /// Called from this interrupt at every crossing, after the averages: the half-cycle that just ended, as measured,
+    /// and the one that starts, as expected (Temp schedules its half-cycle timer here - the ADC's tip conversion can
+    /// come before this interrupt, it has the higher priority).
+    using CrossingHook = void (*)(typename Clock::duration ended,
+                                  typename Clock::duration next);
+    static inline CrossingHook onCrossing{nullptr};
+
+    /// How long ago the hardware edge was when this interrupt runs (Temp: its half-cycle timer's count - the edge's
+    /// event restarts it): a crossing's time is the edge's, however late this interrupt runs behind a higher priority
+    /// one or masked interrupts. nullptr (before the timer runs): this interrupt's own time.
+    using EdgeAge = typename Clock::duration (*)();
+    static inline EdgeAge edgeAge{nullptr};
+    /// The last crossing's edgeAge: how late this interrupt ran (the loop report).
+    static inline typename Clock::duration lastEdgeAge{};
+
     static void edgeCallback() {
-        auto const now = Clock::now();
-        edge           = !edge;
+        auto       now = Clock::now();
+        auto const age = edgeAge != nullptr ? edgeAge() : typename Clock::duration{};
+        now -= age;
+        lastEdgeAge = age;
+        edge        = !edge;
         if(edge) {
             if(currentAverages != averages) { ++currentAverages; }
         }
 
         auto&       currentAvg = edge ? avgE1 : avgE2;
         auto const& nextAvg    = edge ? avgE2 : avgE1;
+        auto const  ended      = now - lastCrossing;
 
-        currentAvg
-          = (currentAvg * currentAverages + (now - lastCrossing) * 8) / (currentAverages + 8);
+        // warming up, the running mean (its runtime divisor is a 64-bit division: ~30 us at 48 MHz, measured
+        // 2026-11-06 - it delayed everything after it in this interrupt past the ADC's); then a moving average
+        // with a weight of 1/8, a shift
+        if(currentAverages < averages) {
+            currentAvg = (currentAvg * currentAverages + ended * 8) / (currentAverages + 8);
+        } else {
+            currentAvg += (ended - currentAvg) / 8;
+        }
 
-        nextCrossing.store(now + nextAvg, std::memory_order_relaxed);
-        nextPeak.store(now + nextAvg / 2, std::memory_order_relaxed);
+        nextHalf.store(nextAvg, std::memory_order_relaxed);
         lastCrossing = now;
+        if(onCrossing != nullptr) { onCrossing(ended, nextAvg); }
     }
 
     using EicLine = Kvasir::EIC::ExtInt<ZCpin,

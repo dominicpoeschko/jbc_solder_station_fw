@@ -115,7 +115,7 @@ private:
             return;
         }
         // nobody reading (no printer on the probe): give up on this one, the next report comes anyway
-        if(++stalled_ > StallTurns) {
+        if(++stalled_ > stallTurns) {
             out_.clear();
             sent_    = 0;
             stalled_ = 0;
@@ -123,10 +123,10 @@ private:
         }
     }
 
-    static constexpr std::uint32_t StallTurns = 1'000;
+    static constexpr std::uint32_t stallTurns = 1'000;
 
-    Kvasir::StaticVector<std::byte, Protocol::MaxFrame> in_;
-    Kvasir::StaticVector<std::byte, Protocol::MaxFrame> out_;
+    Kvasir::StaticVector<std::byte, Protocol::maxFrame> in_;
+    Kvasir::StaticVector<std::byte, Protocol::maxFrame> out_;
     std::size_t                                         sent_{};
     std::uint32_t                                       stalled_{};
     Protocol::LinkCounters                              counters_{};

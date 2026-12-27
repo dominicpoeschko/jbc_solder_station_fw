@@ -1,6 +1,6 @@
-# The host tests of the remote protocol (src/remote/): framing, the command handler and its ranges, and the remote's
-# model (tui/Model.hpp, host/Frames.hpp). They build from a lone checkout - aglio comes from the sibling checkout in
-# kvasir_work when there is one, else from GitHub.
+# The host tests of the remote protocol (src/remote/): framing, the command handler and its ranges, the heater's tip
+# guard (src/TipGuard.hpp), and the remote's model (tui/Model.hpp, host/Frames.hpp). They build from a lone checkout -
+# aglio comes from the sibling checkout in kvasir_work when there is one, else from GitHub.
 #
 # * clang: cmake -S tests -B build/tests-clang -G Ninja -DCMAKE_CXX_COMPILER=clang++
 # * gcc:   cmake -S tests -B build/tests-gcc -G Ninja -DCMAKE_CXX_COMPILER=g++
@@ -13,8 +13,15 @@ set(CMAKE_CXX_STANDARD 26)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+# No build type is CI's build (.github/workflows/ci.yml): Release with its asserts, -O3 without NDEBUG - the firmware
+# keeps its assert()s too.
 if(NOT CMAKE_BUILD_TYPE)
-    set(CMAKE_BUILD_TYPE Debug)
+    set(CMAKE_BUILD_TYPE
+        Release
+        CACHE STRING "" FORCE)
+    set(CMAKE_CXX_FLAGS_RELEASE
+        -O3
+        CACHE STRING "" FORCE)
 endif()
 
 include(FetchContent)
@@ -30,16 +37,40 @@ FetchContent_Declare(
     GIT_REPOSITORY https://github.com/dominicpoeschko/aglio.git
     GIT_TAG master
     SYSTEM)
+# remote/Protocol.hpp sends mp-units quantities: aglio's serializer for them, and mp-units (aglio fetches v2.5.0, or
+# FETCHCONTENT_SOURCE_DIR_MP-UNITS - the justfile points it at the firmware tree's copy)
+set(AGLIO_USE_MP_UNITS
+    ON
+    CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(aglio)
+
+# The heater loop's tests take the SDK's Pid (kvasir/Control/Pid.hpp, header-only, the standard library only):
+# KVASIR_ROOT, else the sibling checkout, else a shallow clone without its submodules (its CMake is not used).
+if(NOT KVASIR_ROOT AND DEFINED ENV{KVASIR_ROOT})
+    set(KVASIR_ROOT "$ENV{KVASIR_ROOT}")
+endif()
+if(NOT KVASIR_ROOT AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/../../Kvasir_SDK/src/kvasir/Control/Pid.hpp)
+    set(KVASIR_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/../../Kvasir_SDK)
+endif()
+if(NOT KVASIR_ROOT)
+    FetchContent_Declare(
+        kvasir_sdk
+        GIT_REPOSITORY https://github.com/kvasir-io/Kvasir_SDK.git
+        GIT_TAG master
+        GIT_SHALLOW TRUE
+        GIT_SUBMODULES "" SOURCE_SUBDIR no_cmake)
+    FetchContent_MakeAvailable(kvasir_sdk)
+    set(KVASIR_ROOT ${kvasir_sdk_SOURCE_DIR})
+endif()
 
 enable_testing()
 
-# The firmware's language flags (no exceptions, no RTTI) and warning set: clang -Weverything with ASan/UBSan, gcc -Wall
-# -Wextra -Wconversion.
+# The firmware's language flags (no exceptions, no RTTI) and warning set: clang -Weverything with ASan/UBSan (-g: the
+# reports name file and line), gcc -Wall -Wextra -Wconversion.
 function(jbc_test name)
     add_executable(${name} ${name}.cpp)
     target_include_directories(${name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../src)
-    target_link_libraries(${name} PRIVATE aglio::aglio)
+    target_link_libraries(${name} PRIVATE aglio::aglio mp-units::systems)
     target_compile_options(${name} PRIVATE -fno-exceptions -fno-rtti)
     if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         target_compile_options(
@@ -61,7 +92,8 @@ function(jbc_test name)
                     -Wno-lifetime-safety-intra-tu-constructor-suggestions
                     -fsanitize=address,undefined
                     -fno-sanitize-recover=all
-                    -fno-omit-frame-pointer)
+                    -fno-omit-frame-pointer
+                    -g)
         target_link_options(${name} PRIVATE -fsanitize=address,undefined)
     else()
         target_compile_options(${name} PRIVATE -Wall -Wextra -pedantic -Wconversion -Wsign-conversion)
@@ -72,8 +104,22 @@ endfunction()
 
 jbc_test(protocol_test)
 jbc_test(handler_test)
+# the heater's tip guard (src/TipGuard.hpp) in a closed loop with a simulated tip: healthy heat-ups pass, dead, stuck
+# and open sensors trip and the heater stays off
+jbc_test(tip_guard_test)
+target_include_directories(tip_guard_test SYSTEM PRIVATE ${KVASIR_ROOT}/src)
+# the heater's control (src/Temperature.hpp's order, tests/HeaterLoop.hpp): a two-node cartridge heats up and holds
+# without overshoot, a long ground plane passes the guard, the transformer sees no DC, broken sensors trip in bounded
+# heat
+jbc_test(heater_control_test)
+target_include_directories(heater_control_test SYSTEM PRIVATE ${KVASIR_ROOT}/src)
+# the ADC interrupt's integer tip arithmetic (src/TipReading.hpp) against the float it replaced, every input
+jbc_test(tip_reading_test)
 # jbc_tui's model and graphs (tui/Model.hpp, tui/Plot.hpp) and the host's frame reader (host/Frames.hpp): no RTXUI, no
 # sockets.
 jbc_test(tui_model_test)
+# the tui's own flags, not the firmware's: host code with exceptions (tui/CMakeLists.txt) - mp-units' text output
+# (unit_symbol, its inplace_vector) holds a throw gcc refuses under -fno-exceptions
+target_compile_options(tui_model_test PRIVATE -fexceptions)
 target_include_directories(tui_model_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../host
                                                   ${CMAKE_CURRENT_SOURCE_DIR}/../tui)

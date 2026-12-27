@@ -37,16 +37,16 @@ struct Chart {
     double                high{};
 };
 
-inline constexpr std::size_t AxisWidth = 6;
+inline constexpr std::size_t axisWidth = 6;
 
 namespace Detail {
     /// One cell's braille dot bit for dot column `dx` (0, 1) and dot row `dy` (0 top .. 3 bottom).
     constexpr std::uint8_t brailleBit(std::size_t dx,
                                       std::size_t dy) {
-        constexpr std::array<std::array<std::uint8_t, 4>, 2> Bits{
+        constexpr std::array<std::array<std::uint8_t, 4>, 2> bits{
           {{0x01, 0x02, 0x04, 0x40}, {0x08, 0x10, 0x20, 0x80}}
         };
-        return Bits[dx][dy];
+        return bits[dx][dy];
     }
 
     /// U+2800 + bits as UTF-8.
@@ -104,13 +104,13 @@ inline Chart temperatureChart(std::deque<Sample> const& history,
                               std::size_t               width,
                               std::size_t               height) {
     Chart chart;
-    if(width <= AxisWidth + 1 || height == 0) { return chart; }
-    auto const cells   = width - AxisWidth;
+    if(width <= axisWidth + 1 || height == 0) { return chart; }
+    auto const cells   = width - axisWidth;
     auto const columns = cells * 2;
     auto const tip
-      = Detail::buckets(history, window, columns, [](Sample const& s) { return s.tip / 10.0; });
+      = Detail::buckets(history, window, columns, [](Sample const& s) { return degrees(s.tip); });
     auto const set = Detail::buckets(history, window, columns, [](Sample const& s) {
-        return s.setpoint / 10.0;
+        return degrees(s.setpoint);
     });
 
     double lo = std::numeric_limits<double>::infinity();
@@ -218,10 +218,10 @@ inline Chart dutyChart(std::deque<Sample> const& history,
                        std::size_t               window,
                        std::size_t               width,
                        std::size_t               height) {
-    static constexpr std::array<char const*, 9> Blocks{" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"};
+    static constexpr std::array<char const*, 9> blocks{" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"};
     Chart                                       chart{.rows = {}, .low = 0, .high = 100};
-    if(width <= AxisWidth + 1 || height == 0) { return chart; }
-    auto const cells  = width - AxisWidth;
+    if(width <= axisWidth + 1 || height == 0) { return chart; }
+    auto const cells  = width - axisWidth;
     auto const duty   = Detail::buckets(history, window, cells, [](Sample const& s) {
         return s.halfCycles == 0 ? 0.0 : static_cast<double>(s.heatedCycles) / s.halfCycles;
     });
@@ -240,9 +240,9 @@ inline Chart dutyChart(std::deque<Sample> const& history,
             if(row == height - 1 && fill == 0 && !std::isnan(d) && d > 0) { fill = 1; }
             std::string const style = std::isnan(d) ? "" : "duty";
             if(line.runs.empty() || line.runs.back().style != style) {
-                line.runs.push_back(Run{Blocks[fill], style});
+                line.runs.push_back(Run{blocks[fill], style});
             } else {
-                line.runs.back().text += Blocks[fill];
+                line.runs.back().text += blocks[fill];
             }
         }
         chart.rows.push_back(std::move(line));
@@ -257,7 +257,7 @@ inline std::string bigText(std::string_view text) {
         std::array<char const*, 3> rows;
     };
 
-    static constexpr std::array<Glyph, 13> Font{
+    static constexpr std::array<Glyph, 13> font{
       {
        {'0', {"█▀█", "█ █", "▀▀▀"}},
        {'1', {" ▀█", "  █", "  ▀"}},
@@ -276,8 +276,8 @@ inline std::string bigText(std::string_view text) {
     };
     std::array<std::string, 3> rows;
     for(auto const c : text) {
-        auto const* glyph = &Font.back();
-        for(auto const& g : Font) {
+        auto const* glyph = &font.back();
+        for(auto const& g : font) {
             if(g.c == c) { glyph = &g; }
         }
         for(std::size_t r = 0; r < 3; ++r) {

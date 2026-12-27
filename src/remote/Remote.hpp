@@ -2,10 +2,11 @@
 // The station's end of the remote (tui/, jbc_tui): both links - the probe's duplex channel and
 // SERCOM1's UART - served from the main loop, one report a link at a time. What goes out, by
 // priority: the Ack of a command, the Tunables after a change or a Get, the Status when it changes
-// (at least every StatusPeriod), the Diagnostics every DiagnosticsPeriod, the Telemetry every
-// TelemetryPeriod. A link nobody reads drops its reports (Link.hpp); the station never waits for a
+// (at least every StatusPeriod), the Diagnostics every diagnosticsPeriod, the Telemetry every
+// telemetryPeriod. A link nobody reads drops its reports (Link.hpp); the station never waits for a
 // host, and nothing a host sends can switch the heater on or reach the 1 h latch.
 #include "../ApplicationConfig.hpp"
+#include "../MetricUnits.hpp"
 #include "../TimingConfig.hpp"
 #include "Handler.hpp"
 #include "Link.hpp"
@@ -15,19 +16,47 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <type_traits>
 
 namespace Remote {
 
 using ProbeLink = Link<ProbeTransport<HW::ComBackend::DuplexChannel<0>>>;
 using UartLink  = Link<UartTransport<RemoteUart>>;
 
+/// One count of a tunable gain in its SI unit; it must be the heater PID's gain unit (HeaterGainUnit).
+template<typename Q>
+constexpr bool countsLikeThePid(auto siUnit) {
+    return Q{1, Q::reference}.template force_in<double>(siUnit).numerical_value_in(siUnit)
+        == static_cast<double>(HeaterGainUnit::num) / static_cast<double>(HeaterGainUnit::den);
+}
+
+static_assert(countsLikeThePid<Protocol::Kp>(Protocol::perDegC)
+                && countsLikeThePid<Protocol::Ki>(Protocol::perDegCSecond)
+                && countsLikeThePid<Protocol::Kd>(Protocol::secondPerDegC),
+              "the tunable gains count what the PID counts: a thousandth of a half-cycle per °C "
+              "(the 0.01 of its "
+              "input and output cancel), per °C s, s per °C");
+
+/// The tunables' gains as the heater's PID counts them (its output limits are not tunable).
+constexpr HeaterPid::Gains pidGains(Values const& v) {
+    return {
+      .kp  = raw(v.kp),
+      .ki  = raw(v.ki),
+      .kd  = raw(v.kd),
+      .tau = static_cast<std::int32_t>(std::chrono::duration_cast<HeaterTimeUnit>(v.tau).count()),
+      .outMin = heaterGains.outMin,
+      .outMax = heaterGains.outMax,
+    };
+}
+
 // The defaults the remote shows are the firmware's own.
-static_assert(Infos[kpMilli].fallback == 300 && HeaterGains.kp == Float_t(0.3));
-static_assert(Infos[kiMilli].fallback == 0 && HeaterGains.ki == Float_t(0));
-static_assert(Infos[kdMilli].fallback == 200 && HeaterGains.kd == Float_t(0.2));
-static_assert(Infos[tauMs].fallback == 700 && HeaterGains.tau == Float_t(0.7));
-static_assert(std::chrono::seconds{Infos[standbyS].fallback} == timingConfig::standbyTimeOut);
-static_assert(std::chrono::seconds{Infos[sleepDelayS].fallback} == timingConfig::sleepTimeOut);
+static_assert([] {
+    auto const g = pidGains(defaults());
+    return g.kp == heaterGains.kp && g.ki == heaterGains.ki && g.kd == heaterGains.kd
+        && g.tau == heaterGains.tau;
+}());
+static_assert(info<standby>().fallback == timingConfig::standbyTimeOut);
+static_assert(info<sleepDelay>().fallback == timingConfig::sleepTimeOut);
 
 inline Protocol::ResetCause resetCause() {
     using C = Kvasir::PM::ResetCause;
@@ -45,9 +74,9 @@ inline Protocol::ResetCause resetCause() {
 template<typename Clock, typename App>
 class Station {
 public:
-    static constexpr auto TelemetryPeriod   = std::chrono::milliseconds{100};
-    static constexpr auto StatusPeriod      = std::chrono::seconds{1};
-    static constexpr auto DiagnosticsPeriod = std::chrono::seconds{1};
+    static constexpr auto telemetryPeriod   = std::chrono::milliseconds{100};
+    static constexpr auto statusPeriod      = std::chrono::seconds{1};
+    static constexpr auto diagnosticsPeriod = std::chrono::seconds{1};
 
     /// Takes what the EEPROM emulation holds (Application took the solder temperature from it already).
     Station(App& app,
@@ -56,6 +85,8 @@ public:
       , fusesOk_{fusesOk}
       , resetCause_{resetCause()} {
         apply(app, false);
+        // the calibration record: a valid one is used from the first conversion on (Temp starts with the defaults)
+        app.heaterManager.setCalibration(calibration().value);
     }
 
     /// One main-loop turn. `latched`: main() left its loop at maxRuntime - commands are refused.
@@ -63,52 +94,76 @@ public:
               bool latched) {
         auto const now = Clock::now();
         latched_ = latched || app.state() == static_cast<std::size_t>(Protocol::State::shutdown);
+        if(latched_ && app.heaterManager.forcing()) { app.heaterManager.releaseForce(); }
 
         // the knob commits the solder temperature too: the remote shows what is in use
-        if(auto const c = static_cast<std::int32_t>(app.solderTemp_); c != values_[solderC]) {
-            values_[solderC] = c;
+        if(app.solderTemp_ != values_.solder) {
+            values_.solder = app.solderTemp_;
             pending_ |= wantTunables;
         }
 
         serve(probe_, app);
         serve(uart_, app);
+        // a refused calibration write is retried here (TempEeeprom's from main's loop)
+        CalEeprom::turn();
 
+        // at most one heavy step a turn - the telemetry window, or one link's report (~80-90 us each, sanitize):
+        // the heater's switch-off 600 us before the crossing is polled from this loop (Temp::turn), and a turn that
+        // did all three plus the ADC interrupt took 660 us (loop report, 2026-11-06)
+        bool heavy = false;
         if(now >= nextTelemetry_) {
             using namespace sc::literals;
-            nextTelemetry_ = now + TelemetryPeriod;
-            telemetry_     = telemetry(app);
+            heavy          = true;
+            nextTelemetry_ = now + telemetryPeriod;
+            auto const w   = app.heaterManager.take();
+            telemetry_     = telemetry(app, w);
             pending_ |= wantTelemetry;
-            UC_LOG_T(
-              "tip {} set {} duty {}/{}",
-              uc_log::metric<"tip"_sc, "°C"_sc, "heater"_sc>(telemetry_.tipDeciC / 10),
-              uc_log::metric<"setpoint"_sc, "°C"_sc, "heater"_sc>(telemetry_.setpointDeciC / 10),
-              uc_log::metric<"heated"_sc, ""_sc, "heater"_sc>(telemetry_.heatedCycles),
-              telemetry_.halfCycles);
+            // raw: the single tip conversions of the window (16 samples summed), step: the largest jump between two
+            // in a row in °C - a reading that alternates with the mains polarity shows here (TipGuard Er10)
+            UC_LOG_T("tip {} set {} duty {}/{} raw {}..{} step {}",
+                     uc_log::metric<"tip"_sc, "heater"_sc>(telemetry_.tip),
+                     uc_log::metric<"setpoint"_sc, "heater"_sc>(telemetry_.setpoint),
+                     uc_log::metric<"heated"_sc, ""_sc, "heater"_sc>(telemetry_.heatedCycles),
+                     telemetry_.halfCycles,
+                     uc_log::metric<"rawMin"_sc, ""_sc, "heater"_sc>(w.rawTempMin),
+                     uc_log::metric<"rawMax"_sc, ""_sc, "heater"_sc>(w.rawTempMax),
+                     uc_log::metric<"step"_sc, "heater"_sc>(w.maxStep));
         }
-        auto const s = status(app, now);
+        // built every turn, but the clocks and the pins only for one that goes out: a duration_cast of the 48 MHz
+        // tick count is a 64-bit division (__udivmoddi4, no divider on the M0+), two of them every turn cost ~19 %
+        // of the loop's time (profile, 2026-11-06)
+        auto s = status(app);
         if(!sameStatus(s, status_) || now >= nextStatus_) {
+            stamp(s, app, now);
             status_     = s;
-            nextStatus_ = now + StatusPeriod;
+            nextStatus_ = now + statusPeriod;
             pending_ |= wantStatus;
         }
         if(now >= nextDiagnostics_) {
-            nextDiagnostics_ = now + DiagnosticsPeriod;
+            nextDiagnostics_ = now + diagnosticsPeriod;
             pending_ |= wantDiagnostics;
+            // the tip's 1 Hz metrics, one line a turn from the next turn on (logTip)
+            tipStats_ = app.heaterManager.takeStats();
+            tipLines_ = tipLineCount;
         }
         // what came up this turn goes to both links
         probe_.want |= pending_;
         uart_.want |= pending_;
         pending_ = 0;
-        send(probe_, app);
-        send(uart_, app);
+        if(!heavy) {
+            // the links take turns; each still has thousands of chances a second for its ~15 reports
+            sendProbeNext_ = !sendProbeNext_;
+            if(sendProbeNext_) {
+                send(probe_, app);
+            } else {
+                send(uart_, app);
+            }
+            if(tipLines_ != 0) { logTip(app); }
+        }
     }
 
-    /// The main loop's turn time, for Diagnostics.
-    void noteTurn(typename Clock::duration d) {
-        auto const us = static_cast<std::uint32_t>(
-          std::chrono::duration_cast<std::chrono::microseconds>(d).count());
-        maxTurnUs_ = std::max(maxTurnUs_, us);
-    }
+    /// The main loop's turn time, for Diagnostics: kept in clock ticks, made microseconds only for the report.
+    void noteTurn(typename Clock::duration d) { maxTurn_ = std::max(maxTurn_, d); }
 
 private:
     enum Want : std::uint8_t {
@@ -116,11 +171,78 @@ private:
         wantTunables    = 1U << 1,
         wantStatus      = 1U << 2,
         wantDiagnostics = 1U << 3,
-        wantTelemetry   = 1U << 4,
+        wantCalibration = 1U << 4,
+        wantTelemetry   = 1U << 5,
     };
 
-    static std::int16_t deci(Float_t c) {
-        return static_cast<std::int16_t>(std::lround(c * Float_t(10)));
+    /// The tip's 1 Hz metric lines (kvasir-bench metrics.md), one a turn: the calibration in use, the polarity offset
+    /// and the after-heat offset (TipStats.hpp; each line only when its classes had conversions - no optional values),
+    /// the ADC results' latest times. Read them with `kvasir_bench.py metrics <build> <target> --name ...`.
+    static constexpr std::uint8_t tipLineCount = 4;
+
+    void logTip(App& app) {
+        using namespace sc::literals;
+        using Stats      = std::remove_cvref_t<decltype(tipStats_)>;
+        auto const& t    = tipStats_;
+        auto const  line = tipLines_--;
+        if(line == 4) {
+            auto const& cal = app.heaterManager.calibration;
+            auto const  q15
+              = std::uint32_t{cal.perCount.numerical_value_in(TipReading::centiDegCQ15)};
+            // 2^-15 of 0.01 °C a count as µ°C a count, rounded: q15 x 10^4 / 2^15
+            mp_units::quantity<mp_units::si::micro<mp_units::si::degree_Celsius>,
+                               std::uint32_t> const gain{
+              (q15 * 10'000U + (1U << 14U)) >> 15U,
+              mp_units::si::micro<mp_units::si::degree_Celsius>};
+            UC_LOG_D(
+              "tip calibration: {} a count ({} / 2^15 of 0.01 °C), offset {}, calibrated {}",
+              uc_log::metric<"gain"_sc, "tip"_sc>(gain),
+              q15,
+              uc_log::metric<"offset"_sc, "tip"_sc>(cal.offset),
+              uc_log::metric<"calibrated"_sc, ""_sc, "tip"_sc>(calibration().calibrated ? 1U : 0U));
+        } else if(line == 3) {
+            if(t.unheatedFirst.n == 0 || t.unheatedSecond.n == 0) { return; }
+            UC_LOG_D(
+              "tip by polarity after unheated half-cycles: first minus second edge {} ({} / {} "
+              "conversions)",
+              uc_log::metric<"polarity"_sc, "tip"_sc>(Stats::mean(t.unheatedFirst)
+                                                      - Stats::mean(t.unheatedSecond)),
+              t.unheatedFirst.n,
+              t.unheatedSecond.n);
+        } else if(line == 2) {
+            auto const unheated = static_cast<std::int32_t>(t.unheatedFirst.n + t.unheatedSecond.n);
+            if(t.afterHeated.n == 0 || unheated == 0) { return; }
+            auto const unheatedMean = TipReading::centi(
+              TipReading::count(t.unheatedFirst.sum + t.unheatedSecond.sum) / unheated);
+            UC_LOG_D(
+              "tip after heated half-cycles: {} over the unheated mean ({} / {} conversions)",
+              uc_log::metric<"afterHeat"_sc, "tip"_sc>(Stats::mean(t.afterHeated) - unheatedMean),
+              t.afterHeated.n,
+              unheated);
+        } else {
+            if(t.unheatedFirst.n + t.unheatedSecond.n + t.afterHeated.n == 0) { return; }
+            UC_LOG_D(
+              "adc results this second, latest: tip {} after the crossing, current {} after the "
+              "peak",
+              uc_log::metric<"tipAfterCrossing"_sc, "adc"_sc>(MetricUnits::micros(t.tipLatest)),
+              uc_log::metric<"currentAfterPeak"_sc, "adc"_sc>(
+                MetricUnits::micros(t.currentLatest)));
+        }
+    }
+
+    /// The calibration record as the station uses it: a valid one, else the defaults (TipReading::valid).
+    static Protocol::TipCalibration calibration() {
+        auto const& r     = CalEeprom::value();
+        bool const  valid = r.calibrated == 1 && TipReading::valid(r.calibration);
+        return {.value      = valid ? r.calibration : TipReading::defaultCalibration,
+                .calibrated = valid,
+                .pending    = CalEeprom::pending()};
+    }
+
+    /// To 0.1 °C, rounded half away from zero (10 Hz, the main loop: a division is fine here).
+    static Protocol::DeciDegC deci(TipReading::Centi c) {
+        auto const v = TipReading::count(c);
+        return {static_cast<std::int16_t>((v >= 0 ? v + 5 : v - 5) / 10), Protocol::deciDegC};
     }
 
     /// A link, what it still has to send, and the answer to its last command.
@@ -146,13 +268,39 @@ private:
         }
         side.ack = out.ack;
         if(out.sendAll) {
-            side.want |= wantTunables | wantStatus | wantDiagnostics;
+            side.want |= wantTunables | wantStatus | wantDiagnostics | wantCalibration;
             return;
+        }
+        if(out.calibrate) {
+            app.heaterManager.setCalibration(out.calibration);
+            CalEeprom::value() = StoredCalibration{.calibrated = 1, .calibration = out.calibration};
+            // a refusal stays pending and is retried by CalEeprom::turn() in turn()
+            if(!CalEeprom::writeValue()) { side.ack.code = Protocol::Ack::Code::storePending; }
+            UC_LOG_W(
+              "tip calibration set by the remote: {} / 2^15 0.01 °C a count, offset {} 0.01 °C",
+              out.calibration.perCount.numerical_value_in(TipReading::centiDegCQ15),
+              out.calibration.offset.numerical_value_in(TipReading::centiDegC));
+            pending_ |= wantCalibration;
+        }
+        if(out.force) {
+            // the transformer over its limit: nothing forced (Temp::turn would release it at once)
+            if(out.forceMask != 0 && app.heaterManager.inhibited.load(std::memory_order_relaxed)) {
+                side.ack.code = Protocol::Ack::Code::refused;
+            } else {
+                app.heaterManager.force(out.forceMask,
+                                        out.forceValues,
+                                        Clock::now() + out.forceHold);
+                UC_LOG_W("outputs forced by the remote: mask {:#x} values {:#x} for {} ms",
+                         out.forceMask,
+                         out.forceValues,
+                         out.forceHold.count());
+            }
+            pending_ |= wantStatus;
         }
         if(out.clearCounters) {
             probe_.link.clearCounters();
             uart_.link.clearCounters();
-            maxTurnUs_ = 0;
+            maxTurn_ = {};
         }
         if(out.changed) {
             apply(app, out.solderChanged);
@@ -162,30 +310,14 @@ private:
 
     void apply(App& app,
                bool solderChanged) {
-        if(solderChanged) { app.setSolderTemp(static_cast<std::uint16_t>(values_[solderC])); }
-        app.setSleepTemp(static_cast<std::uint16_t>(values_[sleepC]));
-        app.setTimeouts(std::chrono::seconds{values_[standbyS]},
-                        std::chrono::seconds{values_[sleepDelayS]});
-        if(gainsOf(values_) != gainsOf(applied_)) {
-            app.heaterManager.setGains(Kvasir::Control::PidGains<Float_t>{
-              .kp     = milli(values_[kpMilli]),
-              .ki     = milli(values_[kiMilli]),
-              .kd     = milli(values_[kdMilli]),
-              .tau    = milli(values_[tauMs]),
-              .outMin = HeaterGains.outMin,
-              .outMax = HeaterGains.outMax,
-            });
-        }
+        if(solderChanged) { app.setSolderTemp(values_.solder); }
+        app.setSleepTemp(values_.sleep);
+        app.setTimeouts(values_.standby, values_.sleepDelay);
+        if(gainsOf(values_) != gainsOf(applied_)) { app.heaterManager.setGains(pidGains(values_)); }
         applied_ = values_;
     }
 
-    static Float_t milli(std::int32_t v) { return static_cast<Float_t>(v) / Float_t(1000); }
-
-    static std::array<std::int32_t,
-                      4>
-    gainsOf(Values const& v) {
-        return {v[kpMilli], v[kiMilli], v[kdMilli], v[tauMs]};
-    }
+    static auto gainsOf(Values const& v) { return std::tuple{v.kp, v.ki, v.kd, v.tau}; }
 
     template<typename L>
     void send(Side<L>& side,
@@ -204,40 +336,43 @@ private:
             break;
         case wantStatus:      link.send(Protocol::Report{status_}); break;
         case wantDiagnostics: link.send(Protocol::Report{diagnostics(app)}); break;
+        case wantCalibration: link.send(Protocol::Report{calibration()}); break;
         default:              link.send(Protocol::Report{telemetry_}); break;
         }
     }
 
-    Protocol::Telemetry telemetry(App& app) {
-        auto const w = app.heaterManager.take();
+    template<typename Window>
+    Protocol::Telemetry telemetry(App&          app,
+                                  Window const& w) {
         auto const n = w.samples;
         return Protocol::Telemetry{
-          .tipDeciC
-          = n == 0 ? deci(app.heaterManager.temp()) : deci(w.sum / static_cast<Float_t>(n)),
-          .tipMinDeciC   = n == 0 ? deci(app.heaterManager.temp()) : deci(w.min),
-          .tipMaxDeciC   = n == 0 ? deci(app.heaterManager.temp()) : deci(w.max),
-          .setpointDeciC = deci(w.setPoint),
-          .rawTemp       = w.rawTemp,
-          .rawCurrent    = w.rawCurrent,
-          .pidCenti      = static_cast<std::uint16_t>(
-            std::lround(std::clamp(w.pidOut, Float_t(0), Float_t(10)) * 100)),
+          .tip          = n == 0 ? deci(app.heaterManager.temp())
+                                 : deci(TipReading::centi(TipReading::count(w.sum) / n)),
+          .tipMin       = n == 0 ? deci(app.heaterManager.temp()) : deci(w.min),
+          .tipMax       = n == 0 ? deci(app.heaterManager.temp()) : deci(w.max),
+          .setpoint     = deci(w.setPoint),
+          .rawTemp      = w.rawTemp,
+          .rawCurrent   = w.rawCurrent,
+          .pid          = w.pidOut,
           .halfCycles   = n,
           .heatedCycles = w.heated,
         };
     }
 
-    Protocol::Status status(App&                       app,
-                            typename Clock::time_point now) const {
-        auto const&  t      = app.heaterManager;
-        auto const   uptime = now - typename Clock::time_point{};
-        auto const   left   = timingConfig::maxRuntime - uptime;
-        std::uint8_t flags  = 0;
+    /// What sameStatus() compares; stamp() adds the clocks and the pins of one that is sent.
+    Protocol::Status status(App& app) const {
+        auto const&  t     = app.heaterManager;
+        std::uint8_t flags = 0;
         if(t.heaterOn) { flags |= Protocol::Flag::heaterOn; }
         if(t.tip1Sleep) { flags |= Protocol::Flag::tipInSleep; }
         if(t.tip1Remove) { flags |= Protocol::Flag::tipRemoved; }
         if(latched_) { flags |= Protocol::Flag::latched; }
-        if(app.preSetTemp_ != app.solderTemp_) { flags |= Protocol::Flag::presetDirty; }
-        if(t.runaway.load(std::memory_order_relaxed)) { flags |= Protocol::Flag::tipNotHeating; }
+        if(App::knob(app.preSetTemp_) != app.solderTemp_) { flags |= Protocol::Flag::presetDirty; }
+        if(t.guard.latched()) {
+            flags |= Protocol::Flag::tipNotHeating;
+        } else if(t.guard.fault() != TipFault::none) {
+            flags |= Protocol::Flag::tipHeld;
+        }
         if(t.inhibited.load(std::memory_order_relaxed)) { flags |= Protocol::Flag::transformerHot; }
         return Protocol::Status{
           .state    = static_cast<Protocol::State>(app.state()),
@@ -246,58 +381,131 @@ private:
           .ledR     = app.led_.r,
           .ledG     = app.led_.g,
           .ledB     = app.led_.b,
-          .presetC  = static_cast<std::uint16_t>(app.preSetTemp_),
-          .uptimeMs = static_cast<std::uint32_t>(
-            std::chrono::duration_cast<std::chrono::milliseconds>(uptime).count()),
-          .latchInS = latched_ || left.count() <= 0
-                      ? 0U
-                      : static_cast<std::uint32_t>(
-                          std::chrono::duration_cast<std::chrono::seconds>(left).count()),
+          .preset   = App::knob(app.preSetTemp_),
+          .uptime   = {},
+          .latchIn  = {},
+          .tipFault = static_cast<std::uint8_t>(t.guard.fault()),
+          .forced   = t.forcedMask.load(std::memory_order_relaxed),
+          .outputs  = 0,
         };
     }
 
-    /// Everything but the clocks: a Status goes out at once when one of these changes.
+    /// The fields of a Status that goes out and that change all the time: the clocks, the pins (SleepSw toggles every
+    /// half-cycle).
+    void stamp(Protocol::Status&          s,
+               App&                       app,
+               typename Clock::time_point now) const {
+        auto const uptime = now - typename Clock::time_point{};
+        auto const left   = timingConfig::maxRuntime - uptime;
+        s.uptime          = std::chrono::duration_cast<Protocol::Uptime>(uptime);
+        s.latchIn         = latched_ || left.count() <= 0
+                            ? Protocol::Seconds32{}
+                            : std::chrono::duration_cast<Protocol::Seconds32>(left);
+        s.outputs         = app.heaterManager.outputLevels();
+    }
+
+    /// A Status goes out at once when one of these changes. Not the clocks, the pins, nor the ADC's cycle: it moves
+    /// through four states every half-cycle and sent a Status every few milliseconds (~200 a second, most of the
+    /// links' bytes and their CRCs) - every Status still carries it.
     static bool sameStatus(Protocol::Status const& a,
                            Protocol::Status const& b) {
-        return a.state == b.state && a.adc == b.adc && a.flags == b.flags && a.ledR == b.ledR
-            && a.ledG == b.ledG && a.ledB == b.ledB && a.presetC == b.presetC;
+        return a.state == b.state && a.flags == b.flags && a.ledR == b.ledR && a.ledG == b.ledG
+            && a.ledB == b.ledB && a.preset == b.preset && a.tipFault == b.tipFault
+            && a.forced == b.forced;
+    }
+
+    /// mA (TipGuard's 32 bits) as the wire's 16, clamped (the sensor gives +-20 A).
+    template<typename Current>
+    static Protocol::MilliAmps16 milliAmps16(Current c) {
+        constexpr auto mA = mp_units::si::milli<mp_units::si::ampere>;
+        auto const     v  = std::clamp<std::int32_t>(c.numerical_value_in(mA), -32'768, 32'767);
+        return Protocol::MilliAmps16{static_cast<std::int16_t>(v), mA};
+    }
+
+    /// The last second's off current per polarity (Temp::lastOffCurrent) as the wire has it.
+    template<typename Off>
+    static std::array<Protocol::OffCurrent,
+                      2>
+    offCurrent(std::array<Off,
+                          2> const& off) {
+        std::array<Protocol::OffCurrent, 2> r{};
+        for(std::size_t i = 0; i < off.size(); ++i) {
+            auto const n = off[i].samples;
+            if(n == 0) { continue; }
+            r[i] = Protocol::OffCurrent{
+              .mean       = milliAmps16(off[i].sum / std::int32_t{n}),
+              .extreme    = milliAmps16(off[i].extreme),
+              .halfCycles = static_cast<std::uint8_t>(std::min<std::uint16_t>(n, 0xFF)),
+            };
+        }
+        return r;
+    }
+
+    /// What Er9 tripped on, while it holds (it latches).
+    static std::optional<Protocol::StuckSwitch> stuck(App& app) {
+        auto const& h = app.heaterManager;
+        if(h.guard.fault() != TipFault::stuckOn) { return std::nullopt; }
+        auto const s     = h.guard.stuckSwitch();
+        auto const small = [](std::uint32_t n) {
+            return static_cast<std::uint8_t>(std::min<std::uint32_t>(n, 0xFF));
+        };
+        return Protocol::StuckSwitch{
+          .current     = milliAmps16(s.current),
+          .positive    = s.positive,
+          .runPositive = small(s.runPositive),
+          .runNegative = small(s.runNegative),
+          .outputs     = h.stuckOutputs(),
+          .forced      = h.stuckForced(),
+        };
     }
 
     Protocol::Diagnostics diagnostics(App& app) const {
         auto const us = [](auto d) {
-            return static_cast<std::uint16_t>(std::min<std::int64_t>(
+            return Protocol::Micros16{static_cast<std::uint16_t>(std::min<std::int64_t>(
               std::chrono::duration_cast<std::chrono::microseconds>(d).count(),
-              0xFFFF));
+              0xFFFF))};
         };
-        std::int16_t trafo = Protocol::Diagnostics::Unknown;
+        std::optional<Protocol::DeciDegC> trafo;
         if(auto const t = app.tempSensTransformer.temperature()) {
-            trafo = static_cast<std::int16_t>(t->numerical_value_in(t->unit) / 100);
+            // m°C to 0.1 °C: the number divided, an integer division by 100 (value_cast would refuse the narrowing)
+            trafo
+              = Protocol::DeciDegC{static_cast<std::int16_t>(t->numerical_value_in(t->unit) / 100),
+                                   Protocol::deciDegC};
         }
+        // 64-bit averages the zero-cross interrupt writes: read with it masked (two words on the M0+)
+        auto const [halfFirst, halfSecond]
+          = Kvasir::criticalSection([] { return std::pair{ZCD::avgE1, ZCD::avgE2}; });
         return Protocol::Diagnostics{
-          .mainsHalfPeriodUs = {us(ZCD::avgE1), us(ZCD::avgE2)},
-          .transformerDeciC  = trafo,
-          .resetCause        = resetCause_,
-          .fusesOk           = fusesOk_,
-          .eepromPending     = TempEeeprom::pending(),
-          .eepromC           = static_cast<std::uint16_t>(TempEeeprom::value().values[solderC]),
-          .maxTurnUs         = maxTurnUs_,
-          .adcConversions    = app.heaterManager.conversions,
-          .probe             = probe_.link.counters(),
-          .uart              = uart_.link.counters(),
+          .mainsHalfPeriod = {us(halfFirst), us(halfSecond)},
+          .transformer     = trafo,
+          .resetCause      = resetCause_,
+          .fusesOk         = fusesOk_,
+          .eepromPending   = TempEeeprom::pending(),
+          .eeprom          = TempEeeprom::value().values.solder,
+          .maxTurn         = std::chrono::duration_cast<Protocol::Micros32>(maxTurn_),
+          .adcConversions  = app.heaterManager.conversions,
+          .probe           = probe_.link.counters(),
+          .uart            = uart_.link.counters(),
+          .offCurrent      = offCurrent(app.heaterManager.lastOffCurrent()),
+          .stuck           = stuck(app),
         };
     }
 
-    Side<ProbeLink>      probe_{};
-    Side<UartLink>       uart_{};
-    Values               values_{defaults()};
-    Values               applied_{defaults()};
-    Protocol::Telemetry  telemetry_{};
-    Protocol::Status     status_{};
-    bool                 fusesOk_;
-    Protocol::ResetCause resetCause_;
-    bool                 latched_{};
-    std::uint8_t         pending_{wantTunables};   // the station says what it uses at boot
-    std::uint32_t        maxTurnUs_{};
+    Side<ProbeLink>          probe_{};
+    Side<UartLink>           uart_{};
+    Values                   values_{defaults()};
+    Values                   applied_{defaults()};
+    Protocol::Telemetry      telemetry_{};
+    Protocol::Status         status_{};
+    bool                     fusesOk_;
+    Protocol::ResetCause     resetCause_;
+    bool                     latched_{};
+    std::uint8_t             pending_{wantTunables
+                                      | wantCalibration};   // the station says what it uses at boot
+    typename Clock::duration maxTurn_{};
+    bool                     sendProbeNext_{};
+    Temp_t::Stats            tipStats_{};
+    std::uint8_t             tipLines_{};
 
     typename Clock::time_point nextTelemetry_{};
     typename Clock::time_point nextStatus_{};

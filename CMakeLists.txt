@@ -30,7 +30,8 @@ project(
 
 include(${KVASIR_ROOT}/cmake/util.cmake)
 
-# Two variants, debug and release, both built for size.
+# Three variants, debug, release and sanitize (UBSan + libc++ hardening: judge a change on the station with it), all
+# built for size.
 kvasir_executable_variants(
     ""
     SOURCES
@@ -40,7 +41,13 @@ kvasir_executable_variants(
     VARIANTS
     debug
     release
+    sanitize
     OPTIMIZATION
     size
     DEBUG_OPTIMIZATION
     size)
+
+# remote/Protocol.hpp sends mp-units quantities: aglio's serializer for them (aglio AGLIO_USE_MP_UNITS)
+foreach(_variant debug release sanitize)
+    target_compile_definitions(${_variant} PRIVATE AGLIO_USE_MP_UNITS)
+endforeach()

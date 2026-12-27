@@ -19,6 +19,8 @@
 #include <chip/atsam_common/SamRotaryEncoder.hpp>
 #include <compare>
 #include <kvasir/StartUp/StartUp.hpp>
+#include <ratio>
+#include <type_traits>
 
 using Clock = HW::SystickClock;
 using Evsys = Kvasir::EVSYS::EvsysBase;
@@ -37,7 +39,24 @@ struct Kvasir::Panic::PanicReaction<Kvasir::Tag::User> {
     using type = Kvasir::Panic::OnPanic::Wait;
 };
 
-using TempOneWire = Kvasir::OneWire<Clock, HW::Pin::trafoTemp, 16>;
+/// The transformer's MAX31820 bus: its slots not masked but checked against the 1-Wire limits, and placed between the
+/// heater's mains-synchronous interrupts (the half-cycle timer's schedule). Masked, a slot held those interrupts off for
+/// up to 70 us and the zero-cross interrupt ran 102 us late (notes/bench.md, 2026-11-07).
+/// Its slots are timed on Clock::ShortInterval (the SysTick counter read once; the driver's default for this clock):
+/// Clock::now() took ~4 us in the sanitize build, and four of them made every read slot 20 us of its 15 (2026-11-07).
+struct TempOneWireConfig : Kvasir::OneWireDefaults {
+    static constexpr auto slotTiming = Kvasir::OneWireSlotTiming::checked;
+
+    struct SlotGate {
+        static bool open(std::chrono::microseconds length) {
+            return HalfCycleTimer<Evsys>::quietFor(length);
+        }
+    };
+};
+
+using TempOneWire = Kvasir::OneWire<Clock, HW::Pin::TrafoTemp, 16, TempOneWireConfig>;
+static_assert(std::is_same_v<TempOneWire::SlotTimer,
+                             Clock::ShortInterval>);
 
 struct DmacConfig {
     static constexpr auto numberOfChannels = 1;
@@ -55,7 +74,7 @@ using RemoteUart = Kvasir::Sercom::Usart::UartBehavior<HW::DebugUartConfig,
 
 /// The NVIC priority of the EIC interrupt, which the zero crossings, the encoder and the button
 /// share.
-inline constexpr int EicPriority = 2;
+inline constexpr int eicPriorityValue = 2;
 
 struct ButtonConfig {
     static constexpr auto longPressTime   = std::chrono::seconds{1};
@@ -65,22 +84,22 @@ struct ButtonConfig {
     static constexpr auto useTime         = true;
     static constexpr auto useHit          = true;
     static constexpr auto invert          = false;
-    static constexpr auto eicPriority     = EicPriority;
+    static constexpr auto eicPriority     = eicPriorityValue;
 };
 
 struct RotaryConfig {
     static constexpr auto useAcceleration = true;
-    static constexpr auto eicPriority     = EicPriority;
+    static constexpr auto eicPriority     = eicPriorityValue;
 };
 
-using Button        = Kvasir::SamPushButton<Clock, HW::Pin::rotarySw, 4, ButtonConfig>;
+using Button        = Kvasir::SamPushButton<Clock, HW::Pin::RotarySw, 4, ButtonConfig>;
 using RotaryEncoder = Kvasir::SamRotaryEncoder<Clock,
-                                               HW::Pin::rotaryA,
-                                               HW::Pin::rotaryB,
+                                               HW::Pin::RotaryA,
+                                               HW::Pin::RotaryB,
                                                Kvasir::SaturatingValue<std::uint16_t, 0, 512>,
                                                RotaryConfig>;
 
-using ZCD = ZeroCrossDectecor<Clock, HW::Pin::zeroCross, EicPriority>;
+using ZCD = ZeroCrossDectecor<Clock, HW::Pin::ZeroCross, eicPriorityValue>;
 
 using Eic = Kvasir::EIC::EicBase;
 
@@ -88,25 +107,49 @@ using Eic = Kvasir::EIC::EicBase;
 /// temperature among them. A knob press stores the solder temperature, the remote's StoreTunables all of
 /// them. Nothing valid in the emulation (a new image, another layout): the defaults.
 struct StoredSettings {
-    auto           operator<=>(StoredSettings const&) const = default;
+    bool           operator==(StoredSettings const&) const = default;
     Remote::Values values{Remote::defaults()};
 };
 
 using TempEeeprom = Kvasir::EepromEmulator<Clock, StoredSettings, 2, Kvasir::Nvm::Array::rwwee>;
-using Float_t     = float;
 
-// kd is positive: it damps (Kvasir::Control::Pid takes the derivative on the measurement).
-// Ki is 0: a PD controller.
-inline constexpr Kvasir::Control::PidGains<Float_t> HeaterGains{
-  .kp     = static_cast<Float_t>(0.3),
-  .ki     = static_cast<Float_t>(0.000),
-  .kd     = static_cast<Float_t>(0.2),
-  .tau    = static_cast<Float_t>(0.7),
-  .outMin = static_cast<Float_t>(0.0),
-  .outMax = static_cast<Float_t>(10.0),
+/// The tip calibration (TipReading.hpp), in a record of its own: ResetTunables and StoreTunables ("F F") never touch
+/// it, only the remote's SetCalibration writes it (remote/Remote.hpp). Nothing valid in it (a new image, never
+/// calibrated, out of TipReading::valid()): calibrated 0 and the defaults, today's factor. No padding: the record's
+/// CRC is over its bytes (chip_atsam_common NVMCTRL.hpp crc16).
+struct StoredCalibration {
+    bool                    operator==(StoredCalibration const&) const = default;
+    std::uint16_t           calibrated{0};   ///< 1: set by a SetCalibration
+    TipReading::Calibration calibration{TipReading::defaultCalibration};
 };
 
-using Temp_t = Temp<Clock, Float_t, HeaterGains, ZCD, Evsys>;
+static_assert(std::has_unique_object_representations_v<StoredCalibration>,
+              "no padding bytes under the record's CRC");
+
+/// Its own ring of two rows in the RWWEE array (D21G17L: 4 KB = 16 rows of 256 B; TempEeeprom has two more).
+using CalEeprom = Kvasir::EepromEmulator<Clock, StoredCalibration, 2, Kvasir::Nvm::Array::rwwee>;
+
+/// The heater's PID in integers (Kvasir::Control::Pid's integral form; a float one cost ~80 us of the tip interrupt,
+/// notes/bench.md): setpoint and reading in 0.01 °C (TipReading::Centi), the output in 0.01 half-cycles (0..1000 of a
+/// window's 10), the gains in thousandths, tau and dt in milliseconds.
+using HeaterGainUnit = std::milli;
+using HeaterTimeUnit = std::chrono::milliseconds;
+using HeaterPid      = Kvasir::Control::Pid<std::int32_t, HeaterGainUnit, HeaterTimeUnit>;
+
+// Every half-cycle (Temp::adcCallback, since 2026-11-07; plans/jbc_measurement_control/control.md, C3): kp 0.8
+// (8 % of full power per °C), ki 1.0 per °C and second, kd 0.1 s on the measurement (positive: it damps - it brakes the
+// heat-up by the rise rate, ~kp x the heater-to-sensor lag, so a sensor behind the heater does not overshoot), tau
+// 0.1 s; output 0..1000 per mille of full power. Simulated: 20 -> 350 °C in 2.6 s (6.4 s with the PD before it: kp
+// 0.3, kd 0.2 s, tau 0.7 s at 10 Hz braked ~110 °C early), overshoot <= 2.9 °C over every plant variant, no droop.
+// Conversion noise above ~1 °C RMS: tau 0.2 s.
+inline constexpr HeaterPid::Gains heaterGains{.kp     = 800,
+                                              .ki     = 1000,
+                                              .kd     = 100,
+                                              .tau    = 100,
+                                              .outMin = 0,
+                                              .outMax = 1000};
+
+using Temp_t = Temp<Clock, HeaterPid, heaterGains, ZCD, Evsys>;
 
 struct AdcIsr {
     using regs = Kvasir::Peripheral::ADC::Registers<>;
@@ -117,12 +160,52 @@ struct AdcIsr {
       = list(action(Kvasir::Nvic::Action::SetPriority<1>{}, InterruptIndex{}),
              action(Kvasir::Nvic::Action::clearPending, InterruptIndex{}));
 
+    /// The interrupt's worst duration by what it handled (main.cpp's loop report reads and clears it): a tip
+    /// conversion (with the PID update, every one since 2026-11-07), a current conversion, anything else.
+    enum Kind : std::uint8_t { tipWithPid, current, other, kindCount };
+
+    static inline std::array<Clock::duration, kindCount> worst{};
+
     // ISR
     static void onIsr() {
+        auto const start = Clock::now();
+        Kind       kind  = other;
         if(temp != nullptr) {
+            if(temp->s == Temp_t::State::waitTemp) {
+                kind = tipWithPid;   // every tip conversion runs the PID
+            } else if(temp->s == Temp_t::State::waitCurrent) {
+                kind = current;
+            }
             temp->adcCallback();
         } else {
             apply(read(regs::RESULT::result));
+        }
+        worst[kind] = std::max(worst[kind], Clock::now() - start);
+    }
+
+    using Isr = Kvasir::Nvic::Isr<std::addressof(onIsr), std::remove_const_t<InterruptIndex>>;
+};
+
+/// ZCD::onCrossing: the heater's half-cycle timer is scheduled from the zero-cross interrupt.
+inline void zcdCrossing(Clock::duration ended,
+                        Clock::duration next) {
+    if(AdcIsr::temp != nullptr) { AdcIsr::temp->onCrossing(ended, next); }
+}
+
+/// TC4, the heater's half-cycle timer (HalfCycleTimer.hpp): the ADC's priority, so neither interrupts the other.
+struct HalfCycleIsr {
+    using InterruptIndex = decltype(Kvasir::Interrupt::tc4);
+
+    static constexpr auto initStepInterruptConfig
+      = list(action(Kvasir::Nvic::Action::SetPriority<1>{}, InterruptIndex{}),
+             action(Kvasir::Nvic::Action::clearPending, InterruptIndex{}));
+
+    static void onIsr() {
+        if(AdcIsr::temp != nullptr) {
+            AdcIsr::temp->onTimer();
+        } else {
+            Temp_t::Timer::onIsr([] {},
+                                 [] {});   // flags cleared: before the application, nothing to time
         }
     }
 
@@ -143,6 +226,7 @@ using Startup = Kvasir::Startup::Startup<HW::ClockSettings,
                                          Button,
                                          Evsys,
                                          AdcIsr,
+                                         HalfCycleIsr,
                                          Dma,
                                          RemoteUart,
                                          HW::PinConfig>;

@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # jbc_tui --dump and --render against jbc_fake (the firmware's command handler and a simulated tip
 # behind a unix socket): tunables set, clamped and refused, the tip heating to its setpoint, the
-# holder, a station reset, the latch, and the screen.
+# holder, a station reset, the latch, the screen and its clicks (a tunable's dialog, the buttons), the
+# debug page (outputs by hand: the keepalive, release on leave and quit, the dead man, select48V's
+# confirm, the latch's refusal) and the suspects of a shorted or leaking FET.
 #
 # No step waits for a time: each waits for the line that shows the state it needs (`--dump until=`,
 # waitLine), so a slow machine only takes longer. A line that never comes is a hang, ended by
@@ -69,7 +71,7 @@ expect "$work/missing.txt" "no link" "the message without a socket"
 startFake
 
 echo "== the station says what it uses"
-dump "$work/get.txt" until='^tunables solder temp=320 sleep temp=210 kp=0.300 ki=0.000 kd=0.200 tau=700' \
+dump "$work/get.txt" until='^tunables solder temp=320 sleep temp=210 kp=0.800 ki=1.000 kd=0.100 tau=100' \
     until='^status state=' until='^diagnostics mains=10000/10000'
 [ $? -eq 0 ] || fail "tunables, status and diagnostics"
 
@@ -80,12 +82,12 @@ dump "$work/set.txt" set=0:350 until='^ack seq=100 ok' until='^tunables solder t
 echo "== out of range: clamped, and the clamped value is what is used"
 dump "$work/clamp.txt" set=2:99999 until='^ack seq=100 clamped to range' until='^tunables .* kp=5.000'
 [ $? -eq 0 ] || fail "kp clamped"
-dump "$work/kp.txt" set=2:300 until='^tunables .* kp=0.300'
+dump "$work/kp.txt" set=2:800 until='^tunables .* kp=0.800'
 [ $? -eq 0 ] || fail "kp back"
 
-echo "== no such tunable"
-dump "$work/index.txt" set=99:1 until='^ack seq=100 unknown tunable'
-[ $? -eq 0 ] || fail "bad index"
+echo "== no such tunable: refused by the tui (exit 2) - a SetTunable has no form for it"
+dump "$work/index.txt" set=99:1
+[ $? -eq 2 ] && grep -q 'INDEX 0\.\.7' "$work/index.txt" || fail "bad index"
 
 echo "== the tip heats up to its setpoint"
 dump "$work/heat.txt" until='^telemetry tip=3[2-9][0-9]\.[0-9] .* set=350\.0'
@@ -113,14 +115,14 @@ waitLine "$work/reset.txt" '^status '
 kill -USR2 "$fakePid"
 wait "$dumpPid"
 [ $? -eq 0 ] || fail "reset seen"
-dump "$work/stored.txt" until='^tunables solder temp=350 .* kp=0.450 .* kd=0.200 .* unsaved=-'
+dump "$work/stored.txt" until='^tunables solder temp=350 .* kp=0.450 .* kd=0.100 .* unsaved=-'
 [ $? -eq 0 ] || fail "the stored set after the reset"
 
 echo "== a stored bad set undone: the defaults into the flash survive a reset, the solder temp stays"
 dump "$work/bad.txt" set=4:4000 store until='^ack seq=101 ok' until='^tunables .* kd=4.000 .* unsaved=-'
 [ $? -eq 0 ] || fail "a bad kd stored"
 dump "$work/factory.txt" defaults store until='^ack seq=101 ok' \
-    until='^tunables solder temp=350 .* kp=0.300 .* kd=0.200 .* unsaved=-'
+    until='^tunables solder temp=350 .* kp=0.800 .* kd=0.100 .* unsaved=-'
 [ $? -eq 0 ] || fail "the defaults stored"
 : >"$work/reset2.txt" # here, not only in the child: waitLine must not match a line of the last run's file
 "$tui" --dump "$sock" until='^station reset' >"$work/reset2.txt" 2>&1 &
@@ -129,19 +131,129 @@ waitLine "$work/reset2.txt" '^status '
 kill -USR2 "$fakePid"
 wait "$dumpPid"
 [ $? -eq 0 ] || fail "second reset seen"
-dump "$work/after.txt" until='^tunables solder temp=350 .* kp=0.300 .* kd=0.200 .* unsaved=-'
+dump "$work/after.txt" until='^tunables solder temp=350 .* kp=0.800 .* kd=0.100 .* unsaved=-'
 [ $? -eq 0 ] || fail "the defaults after the reset"
+
+echo "== the tip calibration: the default first, two points taken, out of range refused, F F and a reset survived"
+dump "$work/cal0.txt" until='^calibration perCountQ15=36536 \(0\.0111499 °C/count\) offset=0\.00 °C calibrated=0'
+[ $? -eq 0 ] || fail "the default calibration"
+dump "$work/cal1.txt" cal=22000@250,30000@350 until='^ack seq=300 ok' \
+    until='^calibration perCountQ15=40960 \(0\.0125000 °C/count\) offset=-25\.00 °C calibrated=1'
+[ $? -eq 0 ] || fail "two points"
+dump "$work/cal2.txt" cal=raw:1000,0 until='^ack seq=300 out of range, nothing changed'
+[ $? -eq 0 ] || fail "out of range at the station"
+dump "$work/cal3.txt" cal=1000@250,2000@350
+[ $? -eq 2 ] && grep -q 'outside' "$work/cal3.txt" || fail "a gain past the limits refused by the tui"
+dump "$work/calff.txt" defaults store until='^ack seq=101 ok'
+[ $? -eq 0 ] || fail "F F with a calibration"
+: >"$work/calreset.txt"
+"$tui" --dump "$sock" until='^station reset' >"$work/calreset.txt" 2>&1 &
+dumpPid=$!
+waitLine "$work/calreset.txt" '^status '
+kill -USR2 "$fakePid"
+wait "$dumpPid"
+[ $? -eq 0 ] || fail "reset with a calibration seen"
+dump "$work/calkept.txt" until='^calibration perCountQ15=40960 .* calibrated=1'
+[ $? -eq 0 ] || fail "the calibration after F F and a reset"
+dump "$work/caldefault.txt" cal=default until='^ack seq=300 ok' \
+    until='^calibration perCountQ15=36536 .* offset=0\.00 °C calibrated=1'
+[ $? -eq 0 ] || fail "back to the default"
 
 echo "== the screen, rendered once"
 "$tui" --render "$sock" 140x40 until='^telemetry' >"$work/screen.txt" 2>&1
 [ $? -eq 0 ] || fail "render"
-expect "$work/screen.txt" "JBC station remote" "the title"
+expect "$work/screen.txt" "JBC +station remote" "the title"
 expect "$work/screen.txt" "live" "the link live"
 expect "$work/screen.txt" "TUNING" "the tuning card"
 expect "$work/screen.txt" "solder temp +350 °C" "a tunable row"
 expect "$work/screen.txt" "all stored" "the store state"
 expect "$work/screen.txt" "DIAGNOSTICS" "the diagnostics card"
 expect "$work/screen.txt" "mains +50.00 Hz" "the mains frequency"
+expect "$work/screen.txt" "tip calibration +0\.0111499 ℃ a count, offset 0\.00 ℃" "the calibration row"
+
+render() { # <out file> <args...>: the screen headless after the steps; exit code in $?
+    local out=$1
+    shift
+    "$tui" --render "$sock" 140x40 for=30 "$@" >"$out" 2>&1
+}
+forces() { # <regex>: how many ForceOutputs lines of the fake match
+    grep -cE "$1" "$work/fake.log"
+}
+
+echo "== a click on a tunable marks it, a second opens its dialog: typed, Set, taken"
+render "$work/dialog.txt" click=kp click=kp shows='Set kp' keys='0.45\r' until='^tunables .* kp=0\.450'
+[ $? -eq 0 ] || fail "kp set through the dialog"
+dump "$work/kp2.txt" set=2:800 until='^tunables .* kp=0.800'
+
+echo "== the buttons: Clear counters and Refresh answered"
+render "$work/buttons.txt" click='Clear counters' until='^ack seq=[0-9]+ ok' click='Refresh' until='^ack seq=[0-9]+ ok'
+[ $? -eq 0 ] || fail "the buttons"
+
+echo "== the debug page: a click forces, the station shows it, the keepalive holds it past the 2 s hold"
+: >"$work/fake.log"
+render "$work/debug.txt" keys='\t' shows='DEBUG: OUTPUTS BY HAND' click='station@tipComSw' \
+    shows='click: heat!' click='click: heat!' until='^status .*forced=tipComSw out=tipComSw' shows='kept [4-9] times' until='^status .*forced=tipComSw'
+[ $? -eq 0 ] || fail "forced and kept"
+expect "$work/debug.txt" "tipComSw +PA10 +ON +forced +high" "the row: ON, forced, the pin high"
+[ "$(grep -m1 '^force ' "$work/fake.log" | grep -c 'mask=0x1 values=0x1')" -eq 1 ] || fail "tipComSw: nothing sent before the second click"
+expect "$work/debug.txt" "heater circuit is closed by this tui" "the heat warning"
+[ "$(forces '^force mask=0x1 values=0x1 hold=2000')" -ge 4 ] || fail "keepalives with a 2 s hold"
+expect "$work/fake.log" "^force mask=0 values=0" "released when the render ended"
+grep -q "hold over" "$work/fake.log" && fail "a hold ran out while the page held it"
+
+echo "== leaving the debug page releases everything"
+: >"$work/fake.log"
+render "$work/leave.txt" keys='\t' click='station@tip1TcSw' until='^status .*forced=tip1TcSw' click=Station \
+    until='^status .*forced=- '
+[ $? -eq 0 ] || fail "released on leaving"
+expect "$work/fake.log" "^force mask=0x80 values=0" "tip1TcSw forced low first"
+expect "$work/fake.log" "^force mask=0 values=0" "then mask 0"
+
+echo "== quitting releases everything"
+: >"$work/fake.log"
+render "$work/quit.txt" keys='\t' click='station@sleepSw' until='^status .*forced=sleepSw' keys=q until='^status .*forced=- '
+[ $? -eq 0 ] || fail "released on quit"
+
+echo "== the dead man: a tui killed while it forces leaves the station releasing by itself within 2 s"
+: >"$work/fake.log"
+"$tui" --render "$sock" 140x40 for=60 keys='\t' click='station@tip2Sw' until='^status .*forced=tip2Sw' \
+    shows='never on the screen' >"$work/deadman.txt" 2>&1 &
+renderPid=$!
+waitLine "$work/fake.log" '^force mask=0x4 values=0x4'
+kill -9 "$renderPid"
+wait "$renderPid" 2>/dev/null
+dump "$work/deadman_after.txt" until='^status .*forced=- '
+[ $? -eq 0 ] || fail "released after the tui died"
+expect "$work/fake.log" "force released: hold over" "the station's own hold ended it"
+grep -q "^force mask=0 " "$work/fake.log" && fail "a release from a killed tui"
+
+echo "== select48V: the first click arms, only the second sends 48 V"
+: >"$work/fake.log"
+render "$work/48v.txt" keys='\t' click='station@select48V' shows='click: 48 V!' click='click: 48 V!' \
+    until='^status .*forced=select48V'
+[ $? -eq 0 ] || fail "48 V after the second click"
+[ "$(forces '^force mask=0x20 values=0x20')" -ge 1 ] || fail "select48V high sent"
+[ "$(head -1 "$work/fake.log" | grep -c 'mask=0x20 values=0x20')" -eq 1 ] || fail "nothing sent before the confirm"
+stopFake
+
+echo "== a shorted Q10: Er9 latches, the suspects name it; Q10 and Q14: the banner"
+startFake stuck=Q10
+dump "$work/q10.txt" until='^status state=SHUTDOWN .*tipFault=9' until='^diagnostics .*stuck=-12200@\+:3/0 stuckOut=tip1Sw,tip1TcSw'
+[ $? -eq 0 ] || fail "Er9 on Q10"
+render "$work/q10screen.txt" keys='\t' shows='Q10 shorted'
+[ $? -eq 0 ] || fail "the suspects name Q10"
+render "$work/q10refused.txt" keys='\t' click='station@tipComSw' click='click: heat!' \
+    shows='refused: the station is latched'
+[ $? -eq 0 ] || fail "a force refused while latched, and shown"
+stopFake
+startFake stuck=Q10,Q14
+render "$work/backup.txt" keys='\t' shows='Er9 and current still flows'
+[ $? -eq 0 ] || fail "the backup switch fails too: the banner"
+stopFake
+startFake leak=Q9
+render "$work/leak.txt" keys='\t' shows='starting to leak'
+[ $? -eq 0 ] || fail "a leaking FET"
+expect "$work/leak.txt" "Q9" "the leaking FET named"
 stopFake
 
 echo "== latched: SHUTDOWN, every change refused, Get still answered"
