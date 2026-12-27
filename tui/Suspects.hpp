@@ -19,13 +19,23 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace Tui {
 
+/// The tip guard's cause in a byte from the station; nullopt for one this program does not know.
+constexpr std::optional<TipFault> tipFaultOf(std::uint8_t code) {
+    if(code > std::to_underlying(TipFault::jumping)) { return std::nullopt; }
+    return static_cast<TipFault>(code);
+}
+
 /// The tip guard's cause (Protocol::Status::tipFault), as the station's "Er<n>" and in words, with how it clears.
 constexpr std::string_view tipFaultText(std::uint8_t code) {
-    switch(static_cast<TipFault>(code)) {
+    constexpr std::string_view unknown = "tip guard: unknown cause";
+    auto const                 fault   = tipFaultOf(code);
+    if(!fault) { return unknown; }
+    switch(*fault) {
     case TipFault::none: return "tip guard ok";
     case TipFault::noRise:
         return "Er1 tip not heating from cold: sensor or front end fault (power cycle)";
@@ -49,7 +59,7 @@ constexpr std::string_view tipFaultText(std::uint8_t code) {
         return "Er10 tip reading jumps: no thermocouple on the input; held, clears 3 s after "
                "steady";
     }
-    return "tip guard: unknown cause";
+    return unknown;
 }
 
 /// What the tip guard calls no current (safetyConfig::noCurrent, 0.5 A): an unheated half-cycle above it is a switch
@@ -131,7 +141,10 @@ inline constexpr std::string_view confirmFet
 
 /// What the tip guard's fault can mean: the parts to look at.
 inline std::string_view faultCauses(std::uint8_t code) {
-    switch(static_cast<TipFault>(code)) {
+    constexpr std::string_view unknown = "an unknown fault code";
+    auto const                 fault   = tipFaultOf(code);
+    if(!fault) { return unknown; }
+    switch(*fault) {
     case TipFault::none: return "";
     case TipFault::noRise:
         return "no rise from cold at full power: a dead or shorted thermocouple, the front end "
@@ -175,7 +188,7 @@ inline std::string_view faultCauses(std::uint8_t code) {
                "(TC+ on the "
                "floating heater winding) without the remove signal";
     }
-    return "an unknown fault code";
+    return unknown;
 }
 
 /// Er9's verdict from what it tripped on: the switch that was open and the FET or the drive.
@@ -240,7 +253,7 @@ inline Suspects suspects(std::optional<Protocol::Status> const&      status,
     bool               named = false;   // Er9 named the switch from what it tripped on
     if(fault != 0) {
         out.lines.emplace_back(tipFaultText(fault));
-        if(static_cast<TipFault>(fault) == TipFault::stuckOn && diagnostics && diagnostics->stuck) {
+        if(tipFaultOf(fault) == TipFault::stuckOn && diagnostics && diagnostics->stuck) {
             for(auto& l : stuckVerdict(*diagnostics->stuck)) { out.lines.push_back(std::move(l)); }
             named = true;
         } else {

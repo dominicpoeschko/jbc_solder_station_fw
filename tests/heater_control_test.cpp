@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <numbers>
 
 namespace {
 
@@ -32,7 +33,6 @@ struct SimClock {
 using Guard = TipGuard<SimClock::time_point>;
 using namespace std::chrono_literals;
 
-constexpr double pi           = 3.14159265358979323846;
 constexpr double sigma        = 5.67e-8;         // W / (m^2 K^4)
 constexpr double countPerC    = 1.0 / 0.01115;   // TipReading::defaultCalibration
 constexpr double rawFullScale = 65520.0;
@@ -205,7 +205,7 @@ struct Station {
         vRms += vDriftPerS * halfS;
         double const r     = heaterR();
         double const pFull = vRms * vRms / r;
-        double const iPk   = std::sqrt(2.0) * vRms / r;
+        double const iPk   = std::numbers::sqrt2 * vRms / r;
         double const amps  = heat ? (currentReadsA >= 0.0 ? currentReadsA : iPk) : 0.0;
         double const iRaw  = 1.67 * rawFullScale / 2.5 + (positive ? amps : -amps) * rawPerAmp
                            + gauss() * 0.027 * rawPerAmp;
@@ -237,7 +237,7 @@ struct Station {
             double const t = (i + 0.5) * dt;
             double       p = 0.0;
             if(heat && t >= 430e-6 && t < halfS - 600e-6) {
-                double const sn = std::sin(pi * t / halfS);
+                double const sn = std::sin(std::numbers::pi * t / halfS);
                 p               = 2.0 * pFull * sn * sn;
             }
             double const qHT = c.gHT * (th - tt);
