@@ -71,7 +71,7 @@ expect "$work/missing.txt" "no link" "the message without a socket"
 startFake
 
 echo "== the station says what it uses"
-dump "$work/get.txt" until='^tunables solder temp=320 sleep temp=210 kp=0.800 ki=1.000 kd=0.100 tau=100' \
+dump "$work/get.txt" until='^tunables solder temp=320 sleep temp=210 kp=0.300 ki=0.050 kd=0.100 tau=400' \
     until='^status state=' until='^diagnostics mains=10000/10000'
 [ $? -eq 0 ] || fail "tunables, status and diagnostics"
 
@@ -82,12 +82,24 @@ dump "$work/set.txt" set=0:350 until='^ack seq=100 ok' until='^tunables solder t
 echo "== out of range: clamped, and the clamped value is what is used"
 dump "$work/clamp.txt" set=2:99999 until='^ack seq=100 clamped to range' until='^tunables .* kp=5.000'
 [ $? -eq 0 ] || fail "kp clamped"
-dump "$work/kp.txt" set=2:800 until='^tunables .* kp=0.800'
+dump "$work/kp.txt" set=2:300 until='^tunables .* kp=0.300'
 [ $? -eq 0 ] || fail "kp back"
 
 echo "== no such tunable: refused by the tui (exit 2) - a SetTunable has no form for it"
 dump "$work/index.txt" set=99:1
-[ $? -eq 2 ] && grep -q 'INDEX 0\.\.7' "$work/index.txt" || fail "bad index"
+[ $? -eq 2 ] && grep -q 'INDEX 0\.\.9' "$work/index.txt" || fail "bad index"
+
+echo "== the sound: off and loud again"
+dump "$work/quiet.txt" set=9:0 until='^tunables .* sound=0'
+[ $? -eq 0 ] || fail "silent"
+dump "$work/loud.txt" set=9:5 until='^ack seq=100 clamped' until='^tunables .* sound=2'
+[ $? -eq 0 ] || fail "loud, clamped"
+
+echo "== the channel: its own switch and thermocouple select (3: asked first what is in it), back to 1"
+dump "$work/ch3.txt" set=8:3 until='^status .*out=(tipComSw,)?tip3Sw1,tip3Sw2,tip2TcSw,tip3TcSw1( |$)'
+[ $? -eq 0 ] || fail "channel 3's outputs"
+dump "$work/ch1.txt" set=8:1 until='^status .*out=(tipComSw,)?tip1Sw,tip1TcSw( |$)'
+[ $? -eq 0 ] || fail "channel 1's outputs"
 
 echo "== the tip heats up to its setpoint"
 dump "$work/heat.txt" until='^telemetry tip=3[2-9][0-9]\.[0-9] .* set=350\.0'
@@ -122,7 +134,7 @@ echo "== a stored bad set undone: the defaults into the flash survive a reset, t
 dump "$work/bad.txt" set=4:4000 store until='^ack seq=101 ok' until='^tunables .* kd=4.000 .* unsaved=-'
 [ $? -eq 0 ] || fail "a bad kd stored"
 dump "$work/factory.txt" defaults store until='^ack seq=101 ok' \
-    until='^tunables solder temp=350 .* kp=0.800 .* kd=0.100 .* unsaved=-'
+    until='^tunables solder temp=350 .* kp=0.300 .* kd=0.100 .* unsaved=-'
 [ $? -eq 0 ] || fail "the defaults stored"
 : >"$work/reset2.txt" # here, not only in the child: waitLine must not match a line of the last run's file
 "$tui" --dump "$sock" until='^station reset' >"$work/reset2.txt" 2>&1 &
@@ -131,7 +143,7 @@ waitLine "$work/reset2.txt" '^status '
 kill -USR2 "$fakePid"
 wait "$dumpPid"
 [ $? -eq 0 ] || fail "second reset seen"
-dump "$work/after.txt" until='^tunables solder temp=350 .* kp=0.800 .* kd=0.100 .* unsaved=-'
+dump "$work/after.txt" until='^tunables solder temp=350 .* kp=0.300 .* kd=0.100 .* unsaved=-'
 [ $? -eq 0 ] || fail "the defaults after the reset"
 
 echo "== the tip calibration: the default first, two points taken, out of range refused, F F and a reset survived"
@@ -181,9 +193,10 @@ forces() { # <regex>: how many ForceOutputs lines of the fake match
 }
 
 echo "== a click on a tunable marks it, a second opens its dialog: typed, Set, taken"
-render "$work/dialog.txt" click=kp click=kp shows='Set kp' keys='0.45\r' until='^tunables .* kp=0\.450'
+# with its spaces: the bar shows the socket's path, and a mktemp name can hold any two letters
+render "$work/dialog.txt" click='kp   ' click='kp   ' shows='Set kp' keys='0.45\r' until='^tunables .* kp=0\.450'
 [ $? -eq 0 ] || fail "kp set through the dialog"
-dump "$work/kp2.txt" set=2:800 until='^tunables .* kp=0.800'
+dump "$work/kp2.txt" set=2:300 until='^tunables .* kp=0.300'
 
 echo "== the buttons: Clear counters and Refresh answered"
 render "$work/buttons.txt" click='Clear counters' until='^ack seq=[0-9]+ ok' click='Refresh' until='^ack seq=[0-9]+ ok'
@@ -254,6 +267,37 @@ startFake leak=Q9
 render "$work/leak.txt" keys='\t' shows='starting to leak'
 [ $? -eq 0 ] || fail "a leaking FET"
 expect "$work/leak.txt" "Q9" "the leaking FET named"
+stopFake
+
+echo "== a tool in another connector: found, followed, named and heated without a click, a C470 on 48 V"
+startFake tool=2:C470
+dump "$work/found.txt" until='^tools selected=1 J11=empty J10=tool:27\.0 J9=empty' until='^status .*tipFault=10' \
+    until='^tunables .* channel=2' until="^status .*led=found show='CH.2'"
+[ $? -eq 0 ] || fail "the tool found in J10 and followed"
+render "$work/heat.txt" until='^tools selected=2 J11=empty J10=tool .*type=C470 supply=48' \
+    until='^telemetry .* peak=11\.[0-9]+/[1-9]' shows='told by'
+[ $? -eq 0 ] || fail "heated by itself"
+expect "$work/heat.txt" "CH2 J10 +C470 +48 V, told by 5\.9 A" "its row"
+expect "$work/heat.txt" "J10: a C470" "the event"
+expect "$work/heat.txt" "POWER ≈ W" "the power graph"
+expect "$work/heat.txt" "CURRENT A" "the current graph"
+dump "$work/ready.txt" until="^status .*led=ready show='3[0-9]\.?[0-9]' sound=ready" ||
+    fail "ready: green, the temperature, the tone"
+
+echo "== tweezers in J9: told by the station, two temperatures, a graph an arm or one for both"
+stopFake
+startFake tool=3:tweezers
+dump "$work/asked.txt" until='^tools selected=4 .*J9=tool armB=tool type=\S+ ' \
+    until='^tools selected=4 .*J9=tool armB=tool type=C120' until="^status .*show='CH3"
+[ $? -eq 0 ] || fail "asked, then known as tweezers"
+render "$work/tweezers.txt" until='^telemetry .* tipB=.* peakB=[0-9.]+/[1-9]' shows='tweezers 2x C120'
+[ $? -eq 0 ] || fail "the tweezers heat"
+[ "$(grep -c 'TEMPERATURE °C' "$work/tweezers.txt")" -eq 2 ] || fail "a temperature graph an arm"
+render "$work/overlay.txt" shows='A and B apart' keys='v' shows='━ arm A  ━ arm B'
+[ $? -eq 0 ] || fail "both arms in one graph"
+render "$work/duty.txt" keys='567' shows='DUTY %'
+[ $? -eq 0 ] || fail "another choice of graphs"
+grep -q 'POWER' "$work/duty.txt" && fail "the power graph switched off"
 stopFake
 
 echo "== latched: SHUTDOWN, every change refused, Get still answered"

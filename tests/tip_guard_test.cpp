@@ -3,8 +3,8 @@
 // Temp::adcCallback's on-cycle count) and the guard. Simulated time only - no clock is read.
 //
 // The plant: the thermocouple reads the tip minus the cold junction (the firmware has no cold-junction compensation),
-// T' = rate * heating - (T - ambient) / tau. The healthy JBC rate is the unchecked "350 °C in 2 s" (TimingConfig.hpp),
-// ~165 °C/s at a 7.8 A peak (130 W at 23.5 V). The current: ACS725LLCTR-20AB, 66 mV/A around VCC/2, read against the
+// T' = rate * heating - (T - ambient) / tau: 120 °C/s at a 12.2 A peak, a C245 recorded on the station (2026-12-29; one node,
+// no lag - tests/heater_control_test.cpp has the fitted plant). The current: ACS725LLCTR-20AB, 66 mV/A around VCC/2, read against the
 // 2.5 V reference, one sign per half-cycle (AC), clipped by the ADC at 2.5 V.
 #include "Check.hpp"
 #include "HeaterLoop.hpp"
@@ -38,11 +38,10 @@ constexpr float rawPerAmp    = static_cast<float>(
   safetyConfig::currentRawPerAmp.numerical_value_in(mp_units::one / mp_units::si::ampere));
 
 struct Tip {
-    float riseCPerS{165.0F};   // full power, no losses
-    float tauS{5.0F};          // the losses' time constant in air
-    float peakA{7.8F};         // the heater current at the peak, cold (20 °C)
-    float ptcPerK{
-      0.0015F};   // the heater's PTC: current and heat fall as 1 / (1 + ptc (T - 20)) (unchecked, control.md)
+    float riseCPerS{120.0F};   // full power, no losses
+    float tauS{15.0F};         // the losses' time constant in air
+    float peakA{12.2F};        // the heater current at the peak, cold (20 °C)
+    float ptcPerK{0.00006F};   // current and heat fall as 1 / (1 + ptc (T - 20)): -2 % at 330 °C
     float ambientC{20.0F};
     float tipC{20.0F};
     float loadPerS{0.0F};   // a joint: extra loss per °C over ambient (1/s)
@@ -89,7 +88,10 @@ struct Station {
     float         lowC{10.0F};   // Sensor::readsLow, and where Sensor::sinking ends
     float         sinkingC{};
     float         sinkStepC{};
-    float         currentZeroV{1.65F + 0.02F};   // VCC/2 and some offset
+    std::uint8_t
+          second{};   // a second tool in this connector (2 or 3), 0: none; the station heats 1
+    float secondC{25.0F};
+    float currentZeroV{1.65F + 0.02F};   // VCC/2 and some offset
     // the heat switch shorted until the safe state: both MOSFETs of its pair (current in every half-cycle), or one
     // (the other's body diode carries one mains polarity only)
     enum class Stuck : std::uint8_t { no, both, positiveOnly, negativeOnly };
@@ -129,8 +131,16 @@ struct Station {
         // +-10 LSB of the 16-sample sum, about the ADC's own noise (TimingConfig.hpp stuckMaxSpanRaw)
         auto const d = static_cast<float>(dither(10));
         float      lsb{};
+        if(auto const reads = loop.reads(); reads != 1) {
+            // with nothing in the heated connector the others read open whatever is in them
+            return reads == second && heaterPresent
+                   ? static_cast<std::uint16_t>(secondC / adcToTempFactor + d)
+                   : HeaterLoop<SimClock::time_point>::emptyRaw(positive);
+        }
         if(floatingLeft > 0) {
-            --floatingLeft;
+            auto next = loop.frame;
+            next.crossing();
+            if(next.clear()) { --floatingLeft; }   // only the readings the guard takes are counted
             return static_cast<std::uint16_t>((positive ? floatingHighRaw : floatingLowRaw) + d);
         }
         switch(sensor) {
@@ -203,9 +213,11 @@ struct Station {
         }
         auto const atPeak = now + halfCycle / 2;
         if(guard.currentSample(atPeak, currentRaw(amps), heating, positive)) {
-            heating = false;
+            heating            = false;
+            loop.frame.looking = false;   // Temp::endLook
             off();
         }
+        loop.atPeak();
 
         bool const heats = conducts && (heating || leaks);
         ++halfCycles;
@@ -282,6 +294,7 @@ char const* name(TipFault f) {
     case TipFault::currentSense:     return "Er8";
     case TipFault::stuckOn:          return "Er9";
     case TipFault::jumping:          return "Er10";
+    case TipFault::secondTool:       return "Er11";
     }
     return "?";
 }
@@ -315,19 +328,18 @@ void healthyCases() {
     Test::testCase("a cartridge twice as heavy, to 450 °C: no fault");
     {
         Station s{};
-        s.tip.riseCPerS = 165.0F / 2.0F;
-        s.tip.tauS      = 10.0F;
+        s.tip.riseCPerS = 120.0F / 2.0F;
+        s.tip.tauS      = 60.0F;
         s.setpointC     = 450.0F;
         Test::check(healthyRun(s, 30s), "reaches the setpoint");
         Test::check(s.guard.fault() == TipFault::none, name(s.guard.fault()));
     }
 
-    Test::testCase(
-      "a cartridge with a third of the power, six times slower with losses, to 450 °C: no fault");
+    Test::testCase("a cartridge with two thirds of the power and the current, to 450 °C: no fault");
     {
         Station s{};
-        s.tip.riseCPerS = 165.0F / 6.0F;
-        s.tip.peakA     = 7.8F / 6.0F;
+        s.tip.riseCPerS = 120.0F / 1.5F;
+        s.tip.peakA     = 12.2F / 1.5F;
         s.tip.tauS      = 30.0F;
         s.setpointC     = 450.0F;
         Test::check(healthyRun(s, 30s), "reaches the setpoint");
@@ -337,7 +349,7 @@ void healthyCases() {
     Test::testCase("a 48 V transformer (twice the rise per amp): no fault");
     {
         Station s{};
-        s.tip.riseCPerS = 330.0F;
+        s.tip.riseCPerS = 240.0F;
         Test::check(healthyRun(s, 10s), "reaches the setpoint");
         Test::check(s.guard.fault() == TipFault::none, name(s.guard.fault()));
     }
@@ -345,7 +357,7 @@ void healthyCases() {
     Test::testCase("cold tip put into a joint at once: neither Er1, Er3 nor Er6");
     {
         Station s{};
-        s.tip.loadPerS = 0.5F;   // full power equilibrium ~ 20 + 165 / 0.7 = 255 °C
+        s.tip.loadPerS = 0.4F;   // full power equilibrium ~ 20 + 103 / 0.47 = 240 °C
         s.run(10s);
         auto const f = s.guard.fault();
         Test::check(f != TipFault::noRise && f != TipFault::stuck && f != TipFault::tooLittleRise,
@@ -356,7 +368,7 @@ void healthyCases() {
     {
         Station s{};
         Test::check(healthyRun(s, 5s), "reaches the setpoint");
-        s.tip.loadPerS = 0.4F;   // full power plateau ~ 20 + 165 / 0.6 = 295 °C
+        s.tip.loadPerS = 0.35F;   // full power plateau ~ 20 + 103 / 0.42 = 265 °C
         s.run(10s);
         Test::check(s.readingC < 320.0F, "the joint pulled it down (full power)");
         s.tip.loadPerS = 0.0F;
@@ -431,14 +443,16 @@ void healthyCases() {
 }
 
 void latchedCases() {
-    Test::testCase("dead sensor at the zero rail: Er3 or Er1 within ~1 s, latched, heater off");
+    Test::testCase(
+      "dead sensor at the zero rail: Er3 or Er1 within 5 s (the pause included), latched, heater "
+      "off");
     {
         Station s{};
         s.sensor = Sensor::deadAtZero;
-        Test::check(s.runUntilFault(3s), "tripped");
+        Test::check(s.runUntilFault(8s), "tripped");
         Test::check(s.guard.fault() == TipFault::stuck || s.guard.fault() == TipFault::noRise,
                     name(s.guard.fault()));
-        Test::check(s.secondsSince({}) <= 1.15, "within the fast window");
+        Test::check(s.secondsSince({}) <= 5.0, "the fast window and two sensor tests");
         Test::check(s.tipAtFault < 250.0F, "the tip did not overheat");
         std::printf("  dead at zero: %s after %.2f s, tip %.0f °C\n",
                     name(s.guard.fault()),
@@ -449,33 +463,30 @@ void latchedCases() {
         Test::check(s.heatedWhileHeld == 0, "no half-cycle heated after the trip");
     }
 
-    Test::testCase("sensor reading low (10 °C, live noise): Er1 within ~1 s");
+    Test::testCase("sensor reading low (10 °C, live noise): Er1 within 5 s");
     {
         Station s{};
         s.sensor = Sensor::readsLow;
-        Test::check(s.runUntilFault(3s), "tripped");
+        Test::check(s.runUntilFault(8s), "tripped");
         Test::check(s.guard.fault() == TipFault::noRise, name(s.guard.fault()));
-        Test::check(s.secondsSince({}) <= 1.15, "within the fast window");
+        Test::check(s.secondsSince({}) <= 5.0, "the fast window and two sensor tests");
         s.run(10s);
         Test::check(s.heatedWhileHeld == 0, "heater off after the trip");
     }
 
-    Test::testCase(
-      "sensor fails low in use (hot tip): Er1, or Er2's heater runaway first, within ~1 s of full "
-      "power");
+    Test::testCase("sensor fails low in use (hot tip): Er1 within 5 s, under 3 s of it heated");
     {
         Station s{};
         Test::check(healthyRun(s, 5s), "reaches the setpoint");
         s.sensor         = Sensor::readsLow;
         auto const since = s.now;
-        Test::check(s.runUntilFault(3s), "tripped");
+        Test::check(s.runUntilFault(8s), "tripped");
         Test::check(s.guard.fault() == TipFault::noRise || s.guard.fault() == TipFault::slowRise,
                     name(s.guard.fault()));
-        Test::check(s.secondsSince(since) <= 1.2, "within ~1 s");
+        Test::check(s.secondsSince(since) <= 5.0, "within 5 s");
     }
 
-    Test::testCase(
-      "reading sinks to 10 °C over 0.4 s in use (a failing contact): Er1 within ~1.5 s");
+    Test::testCase("reading sinks to 10 °C over 0.4 s in use (a failing contact): Er1 within 6 s");
     {
         Station s{};
         Test::check(healthyRun(s, 5s), "reaches the setpoint");
@@ -483,20 +494,19 @@ void latchedCases() {
         s.sinkingC       = s.readingC;
         s.sinkStepC      = s.readingC / 40.0F;   // 40 conversions
         auto const since = s.now;
-        Test::check(s.runUntilFault(5s), "tripped");
+        Test::check(s.runUntilFault(8s), "tripped");
         Test::check(s.guard.fault() == TipFault::noRise
                       || s.guard.fault() == TipFault::tooLittleRise
                       || s.guard.fault() == TipFault::slowRise,
                     name(s.guard.fault()));
-        Test::check(s.secondsSince(since) <= 1.5, "within ~1.5 s");
+        Test::check(s.secondsSince(since) <= 6.0, "within 6 s");
         std::printf("  sinking: %s %.2f s after the fault began, tip %.0f °C\n",
                     name(s.guard.fault()),
                     s.secondsSince(since),
                     static_cast<double>(s.tipAtFault));
     }
 
-    Test::testCase(
-      "reading sinks to 100 °C over 0.4 s in use (above Er6's 50 °C): Er1 within ~1.5 s");
+    Test::testCase("reading sinks to 100 °C over 0.4 s in use (above Er6's 50 °C): Er1 within 6 s");
     {
         Station s{};
         Test::check(healthyRun(s, 5s), "reaches the setpoint");
@@ -505,36 +515,35 @@ void latchedCases() {
         s.sinkingC       = s.readingC;
         s.sinkStepC      = s.readingC / 40.0F;
         auto const since = s.now;
-        Test::check(s.runUntilFault(3s), "tripped");
+        Test::check(s.runUntilFault(8s), "tripped");
         Test::check(s.guard.fault() == TipFault::noRise || s.guard.fault() == TipFault::slowRise,
                     name(s.guard.fault()));
-        Test::check(s.secondsSince(since) <= 1.5, "within ~1.5 s");
+        Test::check(s.secondsSince(since) <= 6.0, "within 6 s");
     }
 
-    Test::testCase("reading frozen just below the setpoint in use: Er3 within 1 s");
+    Test::testCase("reading frozen just below the setpoint in use: Er3 within 1.5 s");
     {
         Station s{};
         Test::check(healthyRun(s, 5s), "reaches the setpoint");
         s.sensor         = Sensor::frozen;
         s.frozenRaw      = static_cast<std::uint16_t>(330.0F / adcToTempFactor);
         auto const since = s.now;
-        Test::check(s.runUntilFault(3s), "tripped");
+        Test::check(s.runUntilFault(8s), "tripped");
         Test::check(s.guard.fault() == TipFault::stuck || s.guard.fault() == TipFault::slowRise,
                     name(s.guard.fault()));
-        Test::check(s.secondsSince(since) <= 1.0,
-                    "within two stuck windows (or the heater's runaway first)");
+        Test::check(s.secondsSince(since) <= 1.5, "within three stuck windows");
         s.run(10s);
         Test::check(s.heatedWhileHeld == 0, "heater off after the trip");
     }
 
-    Test::testCase("front end with a third of the gain: Er6 within ~1.5 s, before the tip burns");
+    Test::testCase("front end with a third of the gain: Er6 within 3.5 s, before the tip burns");
     {
         Station s{};
         s.sensor = Sensor::attenuated;
-        Test::check(s.runUntilFault(5s), "tripped");
+        Test::check(s.runUntilFault(8s), "tripped");
         Test::check(s.guard.fault() == TipFault::tooLittleRise, name(s.guard.fault()));
-        Test::check(s.secondsSince({}) <= 1.5, "within ~1.5 s");
-        Test::check(s.tipAtFault < 300.0F, "the tip below 300 °C");
+        Test::check(s.secondsSince({}) <= 3.5, "within 3.5 s");
+        Test::check(s.tipAtFault < 350.0F, "the tip below 350 °C");
         std::printf("  attenuated x3: %s after %.2f s, tip %.0f °C\n",
                     name(s.guard.fault()),
                     s.secondsSince({}),
@@ -558,34 +567,10 @@ void latchedCases() {
       "the limit: a cartridge three times as heavy looks like a third of the gain - Er6");
     {
         Station s{};
-        s.tip.riseCPerS = 165.0F / 3.0F;
-        s.tip.tauS      = 15.0F;
+        s.tip.riseCPerS = 120.0F / 3.2F;
+        s.tip.tauS      = 45.0F;
         s.runUntilFault(5s);
         Test::check(s.guard.fault() == TipFault::tooLittleRise, name(s.guard.fault()));
-    }
-
-    Test::testCase(
-      "a third of the gain with Er6 blinded (the current reads a constant 0.6 A): the PTC never "
-      "seen, Er2/Er5's short "
-      "budget within 10 s of full power");
-    {
-        Station s{};
-        s.sensor    = Sensor::attenuated;
-        s.tip.peakA = 0.6F;   // just above noCurrent: every amp-second looks like a big rise
-        s.tip.ptcPerK
-          = 0.0F;            // and it stays there: the current tells nothing, its PTC is never seen
-        s.tip.tauS = 4.0F;   // the reading would level off at ~220 °C, below the setpoint
-        s.runUntilFault(60s);
-        Test::check(s.guard.fault() == TipFault::slowRise
-                      || s.guard.fault() == TipFault::fullPowerTooLong,
-                    name(s.guard.fault()));
-        // unconfirmedCharge over the allowance at nominalPeak (TimingConfig.hpp): 9.5 s - before 2026-11-07 Er5 at 30 s
-        Test::check(s.secondsSince({}) <= 10.0,
-                    "within 10 s: the low current reading does not stretch it");
-        std::printf("  a third of the gain, blinded: %s after %.1f s, the tip at %.0f °C\n",
-                    name(s.guard.fault()),
-                    s.secondsSince({}),
-                    static_cast<double>(s.tipAtFault));
     }
 
     Test::testCase("current sensor zero outside 1.47 .. 1.83 V: Er8 at boot, never heats");
@@ -734,6 +719,70 @@ void latchedCases() {
         Test::check(s.safeState, "the safe state ran");
     }
 
+    Test::testCase(
+      "a second tool in connector 2 or 3 from the start: Er11 before any heat, cold or hot");
+    for(std::uint8_t const channel : {std::uint8_t{2}, std::uint8_t{3}}) {
+        for(float const c : {25.0F, 200.0F, 450.0F}) {
+            Station s{};
+            s.second  = channel;
+            s.secondC = c;
+            Test::check(s.runUntilFault(1s), "held");
+            Test::check(s.guard.fault() == TipFault::secondTool, name(s.guard.fault()));
+            Test::check(s.loop.others.found().channel == channel, "the connector it is in");
+            s.run(20s);
+            Test::check(s.guard.fault() == TipFault::secondTool, "held while it is there");
+            Test::check(s.heated == 0, "no half-cycle of heat");
+            Test::check(!s.guard.latched(), "never a latch");
+
+            s.second        = 0;
+            auto const gone = s.now;
+            Test::check(
+              s.runUntil(5s, [](Station const& st) { return st.guard.fault() == TipFault::none; }),
+              "unplugged: clears by itself");
+            Test::check(s.now - gone >= 2900ms && s.now - gone <= 3200ms,
+                        "3 s after it was unplugged");
+            s.sawFault = false;
+            Test::check(healthyRun(s, 10s), "then it heats up");
+            Test::check(!s.sawFault, "without a fault");
+        }
+    }
+
+    Test::testCase(
+      "a second tool plugged in while the tip holds 350 °C or heats up: held within 2.5 s");
+    for(auto const after : {300ms, 800ms, 5000ms, 7770ms, 9130ms}) {
+        Station s{};
+        s.run(after);
+        Test::check(!s.sawFault, "no fault before");
+        s.second         = 3;
+        auto const since = s.now;
+        Test::check(s.runUntilFault(3s), "held");
+        Test::check(s.guard.fault() == TipFault::secondTool, name(s.guard.fault()));
+        Test::check(s.secondsSince(since) <= 2.5, "one period of looks and two looks");
+        auto const heated = s.heated;
+        s.run(10s);
+        Test::check(s.heated == heated, "no heat from then on");
+    }
+
+    Test::testCase("the heated tip pulled, the second tool stays: Er7 probes, back in: Er11 again");
+    {
+        Station s{};
+        s.second = 2;
+        s.run(1s);
+        s.heaterPresent = false;
+        s.sensor        = Sensor::floating;
+        s.run(10s);
+        Test::check(s.guard.fault() == TipFault::jumping || s.guard.fault() == TipFault::noCurrent,
+                    name(s.guard.fault()));
+        Test::check(s.heated == 0, "nothing heated");
+        s.heaterPresent = true;
+        s.sensor        = Sensor::healthy;
+        Test::check(
+          s.runUntil(5s,
+                     [](Station const& st) { return st.guard.fault() == TipFault::secondTool; }),
+          name(s.guard.fault()));
+        Test::check(s.heated == 0, "seen before any heat");
+    }
+
     Test::testCase("a latch holds: a healthy reading and current afterwards do not clear it");
     {
         Station s{};
@@ -804,14 +853,15 @@ void heldCases() {
         auto const since = s.now;
         Test::check(s.runUntil(4s, [](Station const& st) { return st.guard.latched(); }),
                     "latched");
-        Test::check(s.secondsSince(since) <= 2.2, "within a probe period and the fast window");
+        Test::check(s.secondsSince(since) <= 3.6,
+                    "a probe period, the fast window, the sensor test");
         std::printf("  Er7 then dead sensor: %s %.2f s after the tip was back\n",
                     name(s.guard.fault()),
                     s.secondsSince(since));
     }
 
     Test::testCase(
-      "front end driven high, tip in the handle: Er4 within 60 ms, nothing heats while it holds");
+      "front end driven high, tip in the handle: Er4 within 0.4 s, nothing heats while it holds");
     {
         Station s{};
         Test::check(healthyRun(s, 2s), "reaches the setpoint");
@@ -819,7 +869,8 @@ void heldCases() {
         auto const since = s.now;
         Test::check(s.runUntilFault(1s), "held");
         Test::check(s.guard.fault() == TipFault::overRange, name(s.guard.fault()));
-        Test::check(s.secondsSince(since) <= 0.07, "five conversions (+ the mean)");
+        Test::check(s.secondsSince(since) <= 0.4,
+                    "five readings that count (+ the mean), 70 ms apart at most");
         Test::check(!s.guard.latched(), "not latched");
         s.run(30s);
         Test::check(s.guard.fault() == TipFault::overRange, "stays implausible: keeps Er4");
@@ -916,7 +967,8 @@ void heldCases() {
           s.runUntil(5s, [](Station const& st) { return st.guard.fault() == TipFault::none; }),
           "cleared");
         double const after = s.secondsSince(back);
-        Test::check(after >= 2.99 && after <= 3.1, "after the 3 s hold");
+        // put in during a scan: its rest comes on top
+        Test::check(after >= 2.99 && after <= 3.95, "after the 3 s hold");
         std::printf("  Er10 cleared %.2f s after the cartridge was back\n", after);
         Test::check(s.switchedOn == 0, "nothing heated while it held");
         Test::check(healthyRun(s, 10s), "heats up");
@@ -927,7 +979,7 @@ void heldCases() {
     }
 
     Test::testCase(
-      "cartridge pulled in use, no remove signal: Er10 within 50 ms, the switch stays open");
+      "cartridge pulled in use, no remove signal: Er10 within 0.4 s, the switch stays open");
     {
         Station s{};
         Test::check(healthyRun(s, 2s), "reaches the setpoint");
@@ -937,7 +989,7 @@ void heldCases() {
         Test::check(
           s.runUntil(1s, [](Station const& st) { return st.guard.fault() == TipFault::jumping; }),
           "held");
-        Test::check(s.secondsSince(since) <= 0.05, "at the 5th conversion");
+        Test::check(s.secondsSince(since) <= 0.4, "five readings that count, 70 ms apart at most");
         auto const on = s.switchedOn;
         s.run(10s);
         Test::check(s.guard.fault() == TipFault::jumping, name(s.guard.fault()));

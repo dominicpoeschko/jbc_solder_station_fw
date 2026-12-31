@@ -128,7 +128,7 @@ namespace Html {
 <div class="app">
   <top-bar/>
   <tab-bar/>
-  <if condition="{onStation}"><div class="body"><div class="left"><iron-card/><chart-card/></div><div class="right"><tune-card/><if condition="{showSuspects}"><suspects-station/></if><diag-card/></div></div></if>
+  <if condition="{onStation}"><div class="body"><div class="left"><iron-card/><tools-card/><chart-card/></div><div class="right"><tune-card/><if condition="{showSuspects}"><suspects-station/></if><events-card/><diag-card/></div></div></if>
   <else><div class="body"><div class="left"><outputs-card/></div><div class="right"><current-card/><suspects-debug/></div></div></else>
   <key-line/>
   <value-dialog/>
@@ -163,6 +163,11 @@ enum class Cmd : std::uint8_t {
     window2,
     window3,
     window4,
+    graph1,
+    graph2,
+    graph3,
+    graph4,
+    armsView,
     nextPage,
     quit,
     toggle,
@@ -185,9 +190,9 @@ constexpr std::array stationKeys{
   KeyHint{   "R R", "defaults",  Cmd::defaults},
   KeyHint{     "s",    "store",     Cmd::store},
   KeyHint{   "F F",  "→ flash",   Cmd::factory},
-  KeyHint{     "c",    "clear",     Cmd::clear},
-  KeyHint{     "g",  "refresh",       Cmd::get},
   KeyHint{   "1-4",   "window",      Cmd::none},
+  KeyHint{   "5-8",   "graphs",      Cmd::none},
+  KeyHint{     "v",      "A|B",  Cmd::armsView},
   KeyHint{   "Tab",    "debug",  Cmd::nextPage},
   KeyHint{     "q",     "quit",      Cmd::quit},
 };
@@ -216,6 +221,8 @@ public:
     rtxui::Ref<Tui::View::TopBar>       top{rtxui::Ref<Tui::View::TopBar>::New()};
     rtxui::Ref<Tui::View::TabBar>       tabs{rtxui::Ref<Tui::View::TabBar>::New()};
     rtxui::Ref<Tui::View::IronCard>     iron{rtxui::Ref<Tui::View::IronCard>::New()};
+    rtxui::Ref<Tui::View::ToolsCard>    tools{rtxui::Ref<Tui::View::ToolsCard>::New()};
+    rtxui::Ref<Tui::View::EventsCard>   events{rtxui::Ref<Tui::View::EventsCard>::New()};
     rtxui::Ref<Tui::View::ChartCard>    chart{rtxui::Ref<Tui::View::ChartCard>::New()};
     rtxui::Ref<Tui::View::TuneCard>     tune{rtxui::Ref<Tui::View::TuneCard>::New()};
     rtxui::Ref<Tui::View::TextCard>     diag{rtxui::Ref<Tui::View::TextCard>::New()};
@@ -239,6 +246,8 @@ public:
         child("top-bar", top);
         child("tab-bar", tabs);
         child("iron-card", iron);
+        child("tools-card", tools);
+        child("events-card", events);
         child("chart-card", chart);
         child("tune-card", tune);
         child("diag-card", diag);
@@ -259,8 +268,16 @@ public:
                 act(static_cast<Cmd>(static_cast<std::size_t>(Cmd::window1) + i));
             }
         };
-        tune->picked = [this](std::size_t i) { pickTunable(i); };
-        tune->edited = [this](std::size_t i) {
+        chart->toggled = [this](std::size_t i) {
+            if(i < Tui::graphs.size()) {
+                act(static_cast<Cmd>(static_cast<std::size_t>(Cmd::graph1) + i));
+            } else {
+                act(Cmd::armsView);
+            }
+        };
+        tools->picked = [this](std::size_t i) { pickSelection(static_cast<std::uint8_t>(i + 1)); };
+        tune->picked  = [this](std::size_t i) { pickTunable(i); };
+        tune->edited  = [this](std::size_t i) {
             if(i < editCmds.size()) { act(editCmds[i]); }
         };
         tune->stored = [this](std::size_t i) {
@@ -441,6 +458,7 @@ private:
         dirtyTunables    = 1U << 4,
         dirtyAck         = 1U << 5,
         dirtyTick        = 1U << 6,
+        dirtyTools       = 1U << 7,
         dirtyAll         = 0xFFU,
     };
 
@@ -526,6 +544,7 @@ private:
                       }
                       if constexpr(std::is_same_v<T, Protocol::Tunables>) { return dirtyTunables; }
                       if constexpr(std::is_same_v<T, Protocol::Ack>) { return dirtyAck; }
+                      if constexpr(std::is_same_v<T, Protocol::Tools>) { return dirtyTools; }
                       return dirtyDiagnostics;   // TipCalibration: a diagnostics row
                   },
                   *r);
@@ -591,6 +610,11 @@ private:
         case '2': return Cmd::window2;
         case '3': return Cmd::window3;
         case '4': return Cmd::window4;
+        case '5': return Cmd::graph1;
+        case '6': return Cmd::graph2;
+        case '7': return Cmd::graph3;
+        case '8': return Cmd::graph4;
+        case 'v': return Cmd::armsView;
         default:  return Cmd::none;
         }
     }
@@ -603,6 +627,7 @@ private:
         ++inputs_;
         // a two-step action waits for its own second press; anything else disarms it
         if(cmd != Cmd::defaults && cmd != Cmd::factory) { armed_ = Armed::none; }
+        armedSelection_.reset();
         if(cmd != Cmd::toggle) { model_.disarm(); }
         switch(cmd) {
         case Cmd::none: break;
@@ -655,6 +680,21 @@ private:
             window_     = static_cast<std::size_t>(cmd) - static_cast<std::size_t>(Cmd::window1);
             chartDirty_ = true;
             break;
+        case Cmd::graph1:
+        case Cmd::graph2:
+        case Cmd::graph3:
+        case Cmd::graph4:
+            {
+                auto const i
+                  = static_cast<std::size_t>(cmd) - static_cast<std::size_t>(Cmd::graph1);
+                shown_[i]   = !shown_[i];
+                chartDirty_ = true;
+                break;
+            }
+        case Cmd::armsView:
+            splitArms_  = !splitArms_;
+            chartDirty_ = true;
+            break;
         case Cmd::nextPage:
             onStation ? setPage(Page::debug, now) : setPage(Page::station, now);
             break;
@@ -678,6 +718,23 @@ private:
         // leaving the debug page releases everything
         if(station) { sendHand(model_.handRelease(now, "left the debug page")); }
         onStation = station;
+    }
+
+    /// A selection's row: the first click arms, the second sends it - a tool there starts to heat.
+    void pickSelection(std::uint8_t selection) {
+        auto const& t = model_.tools();
+        if(!t || selection == Protocol::connector(t->selected)) {
+            act(Cmd::none);
+            return;
+        }
+        bool const second = armedSelection_ == selection;
+        act(Cmd::none);   // disarms
+        if(second) {
+            if(auto const c = model_.selectChannel(selection)) { send(*c); }
+        } else {
+            armedSelection_ = selection;
+        }
+        refresh(dirtyAll, Tui::Clock::now());
     }
 
     void pickTunable(std::size_t i) {
@@ -786,7 +843,11 @@ private:
         if(input) { refreshKeys(); }
         showSuspects = !model_.suspects().lines.empty() || model_.backupFail().has_value();
         if(onStation) {
-            if((dirty & (dirtyStatus | dirtyTelemetry)) != 0) { refreshIron(); }
+            if((dirty & (dirtyStatus | dirtyTelemetry | dirtyTunables)) != 0) { refreshIron(); }
+            if((dirty & (dirtyTools | dirtyTunables)) != 0 || input) { refreshTools(); }
+            if((dirty & (dirtyTools | dirtyStatus | dirtyTelemetry)) != 0 || input) {
+                refreshEvents();
+            }
             if(chartDirty_) { refreshChart(); }
             if((dirty & (dirtyTunables | dirtyAck)) != 0 || input) { refreshTune(); }
             // the ADC rows move with every Telemetry and Status: the card shows them as of the last Diagnostics (1 Hz)
@@ -822,15 +883,18 @@ private:
             b.stateCls.clear();
             return;
         }
-        b.stateText = std::string{Tui::name(s->state)};
-        b.stateCls  = s->state == Protocol::State::solder   ? "solder"
-                    : s->state == Protocol::State::sleep    ? "sleep"
-                    : s->state == Protocol::State::standby  ? "standby"
-                    : s->state == Protocol::State::remove   ? "remove"
-                    : s->state == Protocol::State::shutdown ? "shutdown"
-                                                            : "";
-        b.led       = css(s->ledR, s->ledG, s->ledB);
-        b.uptime    = clock(
+        b.stateText      = std::string{Tui::name(s->state)};
+        b.stateCls       = s->state == Protocol::State::solder   ? "solder"
+                         : s->state == Protocol::State::sleep    ? "sleep"
+                         : s->state == Protocol::State::standby  ? "standby"
+                         : s->state == Protocol::State::remove   ? "remove"
+                         : s->state == Protocol::State::shutdown ? "shutdown"
+                                                                 : "";
+        auto const light = Front::light(s->front.led);
+        b.led            = css(light.r, light.g, light.b);
+        b.digits         = Tui::digits(s->front);
+        b.ledText        = std::string{Tui::name(s->front.led)};
+        b.uptime         = clock(
           std::chrono::duration_cast<std::chrono::duration<std::uint64_t>>(s->uptime).count());
         if(model_.latched()) {
             b.latchText = "LATCHED - power-cycle";
@@ -876,15 +940,31 @@ private:
         auto const& t = model_.telemetry();
         auto const& s = model_.status();
         if(t) {
-            auto const tipText = Tui::deciC(t->tip);
-            c.tipBig           = Tui::bigText(tipText);
-            auto const near    = Tui::degreesDiff(5);
-            auto const diff    = t->tip - t->setpoint;
-            c.tipCls  = t->setpoint > Protocol::DeciDegC{} && diff > -near && diff < near ? "on-set"
-                      : t->tip >= Tui::degreesDiff(150)                                   ? "hot"
-                      : t->tip >= Tui::degreesDiff(50)                                    ? "warm"
-                                                                                          : "cold";
-            c.spread  = Tui::shown(t->tipMin) + " .. " + Tui::shown(t->tipMax) + " in 100 ms";
+            c.tipBig        = Tui::bigText(Tui::deciC(t->tip));
+            auto const near = Tui::degreesDiff(5);
+            auto const cls  = [&](Protocol::DeciDegC tip) {
+                auto const diff = tip - t->setpoint;
+                return t->setpoint > Protocol::DeciDegC{} && diff > -near && diff < near ? "on-set"
+                     : tip >= Tui::degreesDiff(150)                                      ? "hot"
+                     : tip >= Tui::degreesDiff(50)                                       ? "warm"
+                                                                                         : "cold";
+            };
+            auto const load = [&](std::size_t arm) {
+                return "≈ " + Tui::graphText(model_.history(), Tui::Graph::power, arm) + "  "
+                     + Tui::graphText(model_.history(), Tui::Graph::current, arm);
+            };
+            c.tipCls = cls(t->tip);
+            c.load   = load(0);
+            c.hasB   = t->armB.has_value();
+            c.bigCls = c.hasB ? "two" : "";
+            if(t->armB) {
+                c.spread  = "arm A";
+                c.tipBBig = Tui::bigText(Tui::deciC(t->armB->tip));
+                c.tipBCls = cls(t->armB->tip);
+                c.loadB   = load(1);
+            } else {
+                c.spread = Tui::shown(t->tipMin) + " .. " + Tui::shown(t->tipMax);
+            }
             c.setText = Tui::shown(t->setpoint);
             c.pidText = Tui::formatPid(t->pid) + " / 10";
             c.dutyPermille
@@ -900,6 +980,10 @@ private:
         if(dirty) { c.knobText += "  (press to take)"; }
         c.knobCls                           = dirty ? "blink" : "";
         std::tie(c.heaterText, c.heaterCls) = heater(*s, t);
+        if(s->tipFault == 0 && model_.gainsAreZero()) {
+            c.heaterText = "off: kp and ki are 0";
+            c.heaterCls  = "warn";
+        }
         if((s->flags & Protocol::Flag::tipRemoved) != 0) {
             c.posText = "removed from the handle";
             c.posCls  = "warn";
@@ -933,19 +1017,60 @@ private:
         return {std::format("ON in {} of {} half-cycles", t->heatedCycles, t->halfCycles), "hot"};
     }
 
-    static constexpr std::size_t dutyRows = 3;
-
     /// A chart's rows as one flat run list (RTXUI's loop items carry strings only), "\n" ending a row.
     static void flatten(Tui::Chart const&            plot,
                         std::vector<Tui::View::Run>& out) {
-        out.clear();
         for(std::size_t r = 0; r < plot.rows.size(); ++r) {
             out.push_back(Tui::View::Run{"axis", plot.rows[r].axis});
             for(auto const& run : plot.rows[r].runs) {
                 out.push_back(Tui::View::Run{run.style, run.text});
             }
-            if(r + 1 != plot.rows.size()) { out.back().text += "\n"; }
+            out.back().text += "\n";
         }
+    }
+
+    void refreshTools() {
+        auto&       c = *tools;
+        auto const& t = model_.tools();
+        c.rows.clear();
+        c.hintCls = "dim";
+        if(!t) {
+            c.hint = "the station did not say yet";
+            return;
+        }
+        for(auto const& r : Tui::toolRows(*t)) {
+            c.rows.push_back(Tui::View::ToolLine{.cls     = r.selected ? "marked" : "",
+                                                 .where   = (r.selected ? "▶ " : "  ") + r.where,
+                                                 .what    = r.what,
+                                                 .whatCls = r.cls,
+                                                 .detail  = r.detail});
+        }
+        if(armedSelection_) {
+            c.hint    = Tui::selectionWarning(*armedSelection_);
+            c.hintCls = "warn";
+        } else if(Tui::undecided(*t)) {
+            c.hint    = "two tools: pull one, or click the row to heat";
+            c.hintCls = "warn";
+        } else {
+            c.hint = "the station follows the tool; one at a time";
+        }
+    }
+
+    void refreshEvents() {
+        auto& rows = events->rows;
+        rows.clear();
+        // the right column: the bars and the key line (3), the tunables, the diagnostics and this card's border (2)
+        constexpr std::size_t others = 3 + 10 + Remote::count + 21 + 2;
+        auto const n = std::clamp<std::size_t>(rows_ > others ? rows_ - others : 0, 3, 30);
+        for(auto const& e : model_.events()) {
+            if(rows.size() == n) { break; }
+            rows.push_back(Tui::View::KeyValue{
+              clock(static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::seconds>(e.at).count())),
+              e.text,
+              e.cls});
+        }
+        if(rows.empty()) { rows.push_back(Tui::View::KeyValue{"", "nothing yet", "dim"}); }
     }
 
     void refreshChart() {
@@ -957,16 +1082,72 @@ private:
                                                 windows[i].second,
                                                 " " + std::to_string(i + 1)});
         }
-        auto const samples = windows[window_].first;
+        bool const two = model_.twoArms();
+        c.shown.clear();
+        for(std::size_t i = 0; i < Tui::graphs.size(); ++i) {
+            c.shown.push_back(Tui::View::Chip{shown_[i] ? "toggle on" : "toggle",
+                                              std::string{Tui::name(Tui::graphs[i])},
+                                              " " + std::to_string(i + 5)});
+        }
+        if(two) {
+            c.shown.push_back(
+              Tui::View::Chip{splitArms_ ? "toggle on" : "toggle", "A and B apart", " v"});
+        }
         // the graph card's inside: the terminal less the right column (60), the body's padding (2), the gap (1),
         // the card's border and padding (4); the height what the bar and the tabs (2), the iron card (9: borders,
-        // six rows, its duty bar), the graph card's border, its two heads, the duty rows and the key line (1) leave
-        constexpr std::size_t fixed = 2 + 9 + 2 + 2 + dutyRows + 1;
+        // six rows, its duty bar), the tools card (7), this card's border and its two button rows (4) and the key
+        // line (1) leave
+        constexpr std::size_t fixed   = 2 + 9 + 7 + 4 + 1;
+        auto const            samples = windows[window_].first;
+        auto const&           h       = model_.history();
         auto const            width = std::max<std::size_t>(30, columns_ > 67 ? columns_ - 67 : 30);
         auto const            height = std::max<std::size_t>(6, rows_ > fixed ? rows_ - fixed : 0);
-        flatten(Tui::temperatureChart(model_.history(), samples, width, height), c.chart);
-        flatten(Tui::dutyChart(model_.history(), samples, width, dutyRows), c.duty);
+        auto const            wanted = static_cast<std::size_t>(std::ranges::count(shown_, true));
+        auto const            plan   = Tui::layout(height, two && splitArms_ ? 2 : 1, wanted);
+
+        auto&      out  = c.runs;
+        auto const head = [&](std::string cls, std::string text) {
+            out.push_back(Tui::View::Run{std::move(cls), std::move(text)});
+        };
+        auto const temperature = [&](Tui::Arms arms) {
+            head("label", "TEMPERATURE °C  ");
+            if(arms != Tui::Arms::onlyB) { head("tip", two ? "━ arm A  " : "━ tip  "); }
+            if(two && arms != Tui::Arms::onlyA) { head("arm-b", "━ arm B  "); }
+            head("set", "━ setpoint\n");
+            flatten(Tui::temperatureChart(h, samples, width, plan.temperatureRows, arms), out);
+        };
+        out.clear();
+        if(two && splitArms_) {
+            temperature(Tui::Arms::onlyA);
+            temperature(Tui::Arms::onlyB);
+        } else {
+            temperature(Tui::Arms::all);
+        }
+        std::size_t left = plan.others;
+        for(std::size_t i = 0; i < Tui::graphs.size() && left != 0; ++i) {
+            if(!shown_[i]) { continue; }
+            --left;
+            auto const g = Tui::graphs[i];
+            head("label", std::string{graphHeads[i].first});
+            head("tip", (two ? "━ A " : "━ ") + Tui::graphText(h, g, 0) + "  ");
+            if(two) { head("arm-b", "━ B " + Tui::graphText(h, g, 1) + "  "); }
+            head("dim", std::string{graphHeads[i].second} + "\n");
+            flatten(Tui::graphChart(h, samples, width, Tui::otherRows, g), out);
+        }
+        if(plan.others < wanted) {
+            head("dim",
+                 std::format("{} more: the window is too low for them", wanted - plan.others));
+        }
     }
+
+    /// Tui::graphs' heads: the name with its unit, and what the value is.
+    static constexpr std::array<std::pair<std::string_view, std::string_view>, Tui::graphs.size()>
+      graphHeads{
+        {{"POWER ≈ W  ", "mean over 1 s, at 24 / 48 V nominal"},
+         {"CURRENT A  ", "peak of the heated half-cycles"},
+         {"DUTY %  ", "heated half-cycles of all"},
+         {"PID OUT  ", "0..10, what the loop asks for"}}
+    };
 
     void refreshTune() {
         auto&       c = *tune;
@@ -1157,13 +1338,10 @@ private:
         } else {
             c.keepalive = "keepalive idle: nothing forced by this tui";
         }
-        // the heater circuit closed by the force: tipComSw ON with tip 1 selected (forced or as idle keeps it)
-        bool const com  = hand.asked(0) == Tui::Asked::high;
-        bool const tip1 = hand.asked(1) != Tui::Asked::low;
-        c.hasHeat       = com && tip1;
+        c.hasHeat = hand.heats();
         c.heat
           = c.hasHeat
-            ? "The heater circuit is closed by this tui (tipComSw ON, tip 1 selected): the tip "
+            ? "The heater circuit is closed by this tui (tipComSw ON, a tip selected): the tip "
               "heats at full power - in open air it glows in about 20 s. Release all (a) ends it."
             : "";
     }
@@ -1194,8 +1372,8 @@ private:
                             t->rawCurrent,
                             Tui::signedCurrent(Tui::nominalCurrent(t->rawCurrent))));
             add("tip",
-                Tui::shown(t->tip) + "  set " + Tui::shown(t->setpoint) + "  PID "
-                  + Tui::formatPid(t->pid));
+                Tui::shown(t->tip) + (t->armB ? " / " + Tui::shown(t->armB->tip) : std::string{})
+                  + "  set " + Tui::shown(t->setpoint) + "  PID " + Tui::formatPid(t->pid));
         }
         if(s) {
             auto const [text, cls] = heater(*s, t);
@@ -1211,18 +1389,21 @@ private:
 
     // -- state ----------------------------------------------------------------------------------------------------
 
-    Tui::Model                  model_;
-    std::unique_ptr<Host::Link> link_;
-    rtxui::Screen*              screen_{};
-    Tui::Pacer                  pacer_;
-    std::mutex                  inboxMutex_;
-    std::vector<Incoming>       inbox_;
-    bool                        tapping_{};
-    std::vector<std::string>    tapped_;
-    unsigned                    dirty_{dirtyAll};
-    bool                        chartDirty_{true};
-    Armed                       armed_{Armed::none};
-    std::size_t                 window_{1};
+    Tui::Model                           model_;
+    std::unique_ptr<Host::Link>          link_;
+    rtxui::Screen*                       screen_{};
+    Tui::Pacer                           pacer_;
+    std::mutex                           inboxMutex_;
+    std::vector<Incoming>                inbox_;
+    bool                                 tapping_{};
+    std::vector<std::string>             tapped_;
+    unsigned                             dirty_{dirtyAll};
+    bool                                 chartDirty_{true};
+    Armed                                armed_{Armed::none};
+    std::size_t                          window_{1};
+    std::array<bool, Tui::graphs.size()> shown_{true, true, false, false};
+    bool                                 splitArms_{true};   // tweezers: a temperature graph an arm
+    std::optional<std::uint8_t> armedSelection_;   // the tools row whose next click selects it
     std::size_t                 selectedOutput_{};
     std::size_t                 columns_{140};
     std::size_t                 rows_{40};

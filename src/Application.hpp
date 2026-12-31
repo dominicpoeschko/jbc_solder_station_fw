@@ -36,18 +36,16 @@ struct Application {
     Protocol::DegC sleepTemp_{Protocol::degC(210)};
     RotaryEncoder::type
       preSetTemp_;   ///< the knob's count: whole degrees (knob() is it as a temperature)
-    RotaryEncoder::type oldPreSetTemp_;
-
-    std::uint32_t actionCounter_{1};
-    std::uint32_t menuTimeOutCounter_{1};
+    RotaryEncoder::type oldPreSetTemp_{};
 
     /// Remote-tunable (remote/Tunables.hpp), RAM only: TimingConfig.hpp's values after every boot.
     typename Clock::duration standbyTimeOut_{timingConfig::standbyTimeOut};
     typename Clock::duration sleepTimeOut_{timingConfig::sleepTimeOut};
 
-    /// The status LED as last set (the remote shows it).
-    Rgb::Colour::Value led_{};
-    bool               ledSet_{false};
+    /// What the front shows (FrontPanel.hpp writes it, the remote sends it), and the knob's long press for the remote.
+    Front::Shown shown_{};
+    Front::Sound sound_{Front::Sound::none};
+    bool         soundKey_{false};
 
     time_point_t next{Clock::now()};
     time_point_t menuTime{Clock::now() + timingConfig::menuTimeOut};
@@ -102,15 +100,6 @@ struct Application {
         RotaryEncoder::cnt.store(knobCount(solderTemp_), std::memory_order_relaxed);
     }
 
-    /// Called every loop turn with the state's colour: handed to the driver only when it changes (the device
-    /// compares and queues each set; it re-sends what it holds when the part comes back).
-    void setLed(Rgb::Colour::Value const& c) {
-        if(ledSet_ && c == led_) { return; }
-        ledSet_ = true;
-        led_    = c;
-        ledDriver.template set<Rgb::Colour>(c);
-    }
-
     /// The solder temperature as a knob press takes it: the knob and the display move to it, the EEPROM stores it.
     void setSolderTemp(Protocol::DegC c) {
         solderTemp_ = c;
@@ -132,10 +121,19 @@ struct Application {
     /// Application::stateMachine's index: Protocol::State.
     [[nodiscard]] std::size_t state() const { return st_.index(); }
 
-    bool tip1oldSleep{false};
-    bool tip1oldRemoved{false};
+    /// When the idle timeout switches the heater off; nothing where it does not run.
+    [[nodiscard]] std::optional<time_point_t> standbyAt() const {
+        if(auto const* s = std::get_if<Solder>(&st_)) { return s->timeOutStandby; }
+        if(auto const* s = std::get_if<Sleep>(&st_)) { return s->timeOutStandby; }
+        return std::nullopt;
+    }
+
+    bool oldTipSleep{false};
+    bool oldTipRemoved{false};
     /// The tip guard's fault as last logged.
-    TipFault tipFault_{TipFault::none};
+    TipFault        tipFault_{TipFault::none};
+    Cartridge::Type cartridge_{Cartridge::Type::unknown};   // the last one logged
+    std::uint32_t   overCurrents_{};
 
     template<class... Ts>
     struct Overloaded : Ts... {
@@ -155,16 +153,24 @@ struct Application {
     void turn() {
         auto const currentTime{Clock::now()};
         //TODO
-        bool         tip1Sleep{heaterManager.tip1Sleep};
-        bool         tip1Removed{heaterManager.tip1Remove};
+        bool         tipSleep{heaterManager.tipSleep};
+        bool         tipRemoved{heaterManager.tipRemove};
         std::uint8_t handlingEvent{0};
-        if(tip1Sleep != tip1oldSleep) { ++handlingEvent; }
-        if(tip1Removed != tip1oldRemoved) { ++handlingEvent; }
-        tip1oldRemoved = tip1Removed;
-        tip1oldSleep   = tip1Sleep;
+        if(tipSleep != oldTipSleep) { ++handlingEvent; }
+        if(tipRemoved != oldTipRemoved) { ++handlingEvent; }
+        oldTipRemoved = tipRemoved;
+        oldTipSleep   = tipSleep;
 
         preSetTemp_ = RotaryEncoder::cnt.load(std::memory_order_relaxed);
-        //display.setText("1223", std::nullopt);
+        // a turned knob nobody pressed: forgotten, or the next press would take a value nobody sees any more
+        if(preSetTemp_ != oldPreSetTemp_) {
+            oldPreSetTemp_ = preSetTemp_;
+            menuTime       = currentTime + timingConfig::menuTimeOut;
+        } else if(knob(preSetTemp_) != solderTemp_ && currentTime > menuTime) {
+            preSetTemp_    = knobCount(solderTemp_);
+            oldPreSetTemp_ = preSetTemp_;
+            RotaryEncoder::cnt.store(preSetTemp_, std::memory_order_relaxed);
+        }
         Button::handler([&](auto e, [[maybe_unused]] auto const& t) {
             switch(e) {
             case Button::Event::Type::releaseShort:
@@ -180,29 +186,38 @@ struct Application {
                 }
                 break;
             //TODO change button type
+            case Button::Event::Type::longPress:   soundKey_ = true; break;
             case Button::Event::Type::hit:
-            case Button::Event::Type::longPress:
             case Button::Event::Type::releaseLong: break;
             }
         });
 
         if(currentTime > next) {
-            //KL_D("remove: {} sleep: {}", tip1Removed.getValue(), tip1Sleep.getValue());
+            //KL_D("remove: {} sleep: {}", tipRemoved.getValue(), tipSleep.getValue());
             //KL_D("{}", st_.index());
             next += 10ms;
         }
 
         if(currentTime > failTime) { st_ = Shutdown{}; }
         // the tip guard (TipGuard.hpp; the ADC interrupt has switched the heater off already): a latched fault ends
-        // in Shutdown like the 1 h limit - a retry would heat on the same broken reading again; Er4/Er7 only hold the
+        // in Shutdown like the 1 h limit - a retry would heat on the same broken reading again; Er4/Er7/Er10/Er11 only hold the
         // heater while their cause is there, the state machine runs on
-        if(auto const why = heaterManager.guard.fault(); why != tipFault_) {
+        if(auto const why = heaterManager.fault(); why != tipFault_) {
             logTipFault(why, tipFault_);
+            // while J9 is only being looked at there are no tweezers yet
+            if(why != TipFault::none && heaterManager.arms
+               && heaterManager.arms->kind() == J9Tool::Kind::tweezers)
+            {
+                UC_LOG_W(
+                  "tweezers: arm {}",
+                  std::string_view{
+                    &heaterManager.faultGuard() == &heaterManager.arms->arms[0].guard ? "A" : "B"});
+            }
             if(why == TipFault::stuckOn) {
                 // which polarity conducts: one only = one MOSFET of the switch shorted, its sign names which
                 // (plans/jbc_stuck_switch)
                 using namespace sc::literals;
-                auto const s = heaterManager.guard.stuckSwitch();
+                auto const s = heaterManager.faultGuard().stuckSwitch();
                 UC_LOG_C(
                   "Er9 on {} in a {} half-cycle; unheated half-cycles with current in a row: + {}, "
                   "- {}",
@@ -211,7 +226,27 @@ struct Application {
                   s.runPositive,
                   s.runNegative);
             }
+            if(why == TipFault::secondTool) {
+                auto const at = heaterManager.othersNow().found();
+                UC_LOG_W("Er11 seen in channel {} at {}", at.channel, at.reading);
+            }
             tipFault_ = why;
+        }
+        if(auto const c = heaterManager.cartridgeNow();
+           c.type != cartridge_ || c.overCurrents != overCurrents_)
+        {
+            if(c.overCurrents != overCurrents_) {
+                UC_LOG_W("48 V taken back: a current no C470 draws; 24 V until the tip was pulled");
+            } else if(c.type == Cartridge::Type::unknown) {
+                UC_LOG_I("cartridge gone or in doubt: 24 V until the next one is named");
+            } else {
+                UC_LOG_I("cartridge {} by {} at the peak: {} V",
+                         std::string_view{Cartridge::name(c.type)},
+                         c.namedBy,
+                         Cartridge::profile(c.type).supply48 ? 48 : 24);
+            }
+            cartridge_    = c.type;
+            overCurrents_ = c.overCurrents;
         }
         if(latches(tipFault_) && !std::holds_alternative<Shutdown>(st_)) { st_ = Shutdown{}; }
         watchTransformer();
@@ -223,35 +258,27 @@ struct Application {
               return Sleep{currentTime + sleepTimeOut_, currentTime + standbyTimeOut_};
           },
           [&](Sleep const& state) -> StateMachine {
-              if(currentTime > state.timeOutSleep) {
-                  setLed({0, 0, 3});
-                  heaterManager.setTemp(celsius(sleepTemp_));
-              } else {
-                  setLed({0, 3, 0});
-              }
+              if(currentTime > state.timeOutSleep) { heaterManager.setTemp(celsius(sleepTemp_)); }
 
               if(currentTime > state.timeOutStandby) { return Standby{}; }
-              if(tip1Sleep) { return state; }
+              if(tipSleep) { return state; }
               return Solder{currentTime + standbyTimeOut_};
           },
           [&](Solder const& state) -> StateMachine {
-              setLed({0, 0, 0});
               heaterManager.setTemp(celsius(solderTemp_));
-              if(tip1Sleep) {
+              if(tipSleep) {
                   return Sleep{currentTime + sleepTimeOut_, currentTime + standbyTimeOut_};
               }
-              if(tip1Removed) { return Remove{}; }
+              if(tipRemoved) { return Remove{}; }
               if(currentTime > state.timeOutStandby) { return Standby{}; }
               return state;
           },
           [&](Remove const& state) -> StateMachine {
               heaterManager.setTemp(Temp_t::Centi{});
-              setLed({1, 0, 2});
-              if(tip1Removed) { return state; }
+              if(tipRemoved) { return state; }
               return Sleep{currentTime + sleepTimeOut_, currentTime + standbyTimeOut_};
           },
           [&](Standby const& state) -> StateMachine {
-              setLed({1, 1, 0});
               heaterManager.setTemp(Temp_t::Centi{});
               if(handlingEvent > 0) {
                   handlingEvent = 0;
@@ -261,26 +288,9 @@ struct Application {
           },
           [&](Shutdown const& state) -> StateMachine {
               heaterManager.setTemp(Temp_t::Centi{});
-              setLed({10, 0, 0});
               //To leave this state you must reboot the system
               return state;
           });
-
-        if(heaterManager.heaterOn) {
-            setLed({1, 0, 0});
-        } else {
-        }
-
-        if(tipFault_ != TipFault::none) {
-            display.setBlinkMode();   // "Er<n>", blinking while it holds
-        } else if(knob(preSetTemp_) != solderTemp_) {
-            ++actionCounter_;
-            display.setBlinkMode();
-        } else {
-            display.setStaticMode();
-        }
-        display.displayValue = preSetTemp_;
-        display.error        = static_cast<std::uint8_t>(tipFault_);
 
         tempSensTransformer.turn();
         display.turn();
@@ -320,6 +330,8 @@ struct Application {
                 UC_LOG_I("Er7 cleared: heater current flows again, heater free");
             } else if(before == TipFault::jumping) {
                 UC_LOG_I("Er10 cleared: tip reading steady again, heater free");
+            } else if(before == TipFault::secondTool) {
+                UC_LOG_I("Er11 cleared: the other connectors are empty, heater free");
             }
             break;
         case TipFault::noRise:
@@ -369,6 +381,11 @@ struct Application {
               "of "
               "the handle, open contact); heater held until it is steady for 3 s");
             break;
+        case TipFault::secondTool:
+            UC_LOG_W(
+              "Er11 a tool in another connector: it would be heated too; heater held until it is "
+              "unplugged for 3 s");
+            break;
         case TipFault::currentSense:
             UC_LOG_C(
               "Er8 heater current sensor zero implausible - current sense fault; heater off until "
@@ -384,9 +401,8 @@ struct Application {
         }
     }
 
-    void fault() {
-        //Display ERR
-        setLed({10, 0, 0});
+    /// The main loop after the 1 h switch-off.
+    void ended() {
         display.turn();
         ::I2C::turn();
         parts.turn();

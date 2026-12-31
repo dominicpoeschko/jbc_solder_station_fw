@@ -10,6 +10,7 @@
 //
 // Not in here on purpose: the heater itself, and the 1 h safety latch (TimingConfig.hpp
 // failTimeOut and maxRuntime, CLAUDE.md "The safety latch") - no command reaches those.
+#include "Outputs.hpp"
 #include "Units.hpp"
 
 #include <algorithm>
@@ -34,6 +35,8 @@ enum Index : std::uint8_t {
     tau,          ///< the PID's derivative filter
     standby,      ///< Sleep/Solder -> Standby (heater off) without a handling event
     sleepDelay,   ///< Sleep's delay before the sleep temperature is set
+    channel,      ///< the connector that heats (remote/Outputs.hpp)
+    sound,        ///< the buzzer's loudness; a long press of the knob switches it off and on
     count
 };
 
@@ -46,6 +49,8 @@ struct Values {
     Protocol::Millis16  tau;
     Protocol::Seconds16 standby;
     Protocol::Seconds16 sleepDelay;
+    Protocol::Channel   channel;
+    Protocol::Loudness  sound;
 
     constexpr bool operator==(Values const&) const = default;
 };
@@ -58,7 +63,9 @@ inline constexpr std::tuple members{&Values::solder,
                                     &Values::kd,
                                     &Values::tau,
                                     &Values::standby,
-                                    &Values::sleepDelay};
+                                    &Values::sleepDelay,
+                                    &Values::channel,
+                                    &Values::sound};
 static_assert(std::tuple_size_v<decltype(members)> == count);
 
 template<std::size_t I>
@@ -168,6 +175,10 @@ namespace Detail {
 
     constexpr Protocol::Seconds16 s(std::uint16_t v) { return Protocol::Seconds16{v}; }
 
+    constexpr Protocol::Channel channelOf(std::uint16_t c) {
+        return Protocol::Channel{c, mp_units::one};
+    }
+
     // parentheses, not braces: the formatter aligns a braced list of structs as one table, and these differ in type
     inline constexpr std::tuple infos(
       Info<Protocol::DegC>{.name     = "solder temp",
@@ -191,7 +202,7 @@ namespace Detail {
                          .decimals = 3,
                          .min      = kp(0),
                          .max      = kp(5000),
-                         .fallback = kp(800),
+                         .fallback = kp(300),
                          .step     = kp(10),
                          .help     = "Proportional gain: tenths of full power per °C of error"},
       Info<Protocol::Ki>{.name     = "ki",
@@ -199,7 +210,7 @@ namespace Detail {
                          .decimals = 3,
                          .min      = ki(0),
                          .max      = ki(5000),
-                         .fallback = ki(1000),
+                         .fallback = ki(50),
                          .step     = ki(10),
                          .help     = "Integral gain (0: a PD loop)"},
       Info<Protocol::Kd>{.name     = "kd",
@@ -217,7 +228,7 @@ namespace Detail {
                                .decimals = 0,
                                .min      = ms(5),
                                .max      = ms(5000),
-                               .fallback = ms(100),
+                               .fallback = ms(400),
                                .step     = ms(10),
                                .help     = "Derivative filter time constant"},
       Info<Protocol::Seconds16>{.name     = "standby after",
@@ -235,7 +246,24 @@ namespace Detail {
                                 .max      = s(600),
                                 .fallback = s(0),
                                 .step     = s(5),
-                                .help     = "Time in the holder before the sleep temp applies"});
+                                .help     = "Time in the holder before the sleep temp applies"},
+      Info<Protocol::Channel>{
+        .name     = "channel",
+        .unit     = "",
+        .decimals = 0,
+        .min      = channelOf(1),
+        .max      = channelOf(Protocol::selections),
+        .fallback = channelOf(1),
+        .step     = channelOf(1),
+        .help     = "The connector that heats; follows the tool by itself (4: tweezers in J9)"},
+      Info<Protocol::Loudness>{.name     = "sound",
+                               .unit     = "",
+                               .decimals = 0,
+                               .min      = Protocol::silent,
+                               .max      = Protocol::loudest,
+                               .fallback = Protocol::loudest,
+                               .step     = channelOf(1),
+                               .help     = "Buzzer: 0 off, 1 soft, 2 loud (a long press: off/on)"});
 }   // namespace Detail
 
 template<std::size_t I>

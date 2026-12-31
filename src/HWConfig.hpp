@@ -6,6 +6,7 @@
 #include "uc_log/uc_log.hpp"
 
 #include <chip/Fuses.hpp>
+#include <chip/atsam_common/TccTone.hpp>
 #include <kvasir/Hal/Uart.hpp>
 #include <kvasir/Runtime/AnnouncedReset.hpp>
 
@@ -69,11 +70,12 @@ struct ClockSettings {
                                             .dpllRunStandby = true}>;
     // The tree's clocks, and what peripheryClockInit routes (atsam_common Clocks.hpp): generator 3
     // (the FDPLL at ClockSpeed / 32) to SERCOM3, whose I2C claims its core clock at clockSpeed.
-    // Generator 0 (the CPU clock) to SERCOM1, the remote's USART (DebugUartConfig).
+    // Generator 0 (the CPU clock) to SERCOM1, the remote's USART (DebugUartConfig), and TCC0, the buzzer.
     using Provides = brigand::append<
       Tree::Provides,
       brigand::list<Kvasir::Hal::Clk<Kvasir::Clocks::ClkSercomCore<3>, clockSpeedValue / 32>,
-                    Kvasir::Hal::Clk<Kvasir::Clocks::ClkSercomCore<1>, clockSpeedValue>>>;
+                    Kvasir::Hal::Clk<Kvasir::Clocks::ClkSercomCore<1>, clockSpeedValue>,
+                    Kvasir::Hal::Clk<Kvasir::Clocks::ClkTcc<0>, clockSpeedValue>>>;
 
     // the expected solver result: DIV 3, LDR 47, GCLK0 / 1, 1 wait state
     static_assert(Tree::dpll.div == 3 && Tree::dpll.ldr == 47 && Tree::dpll.ldrFrac == 0
@@ -113,6 +115,7 @@ struct ClockSettings {
               PeripheralChannelController<0, Peripheral::evsys_0>::enable(),
               // the half-cycle timer (HalfCycleTimer.hpp), 48 MHz
               PeripheralChannelController<0, Peripheral::tc4_tc5>::enable(),
+              PeripheralChannelController<0, Peripheral::tcc0_tcc1>::enable(),
               PeripheralChannelController<3, Peripheral::sercom3_core>::enable(),
               PeripheralChannelController<4, Peripheral::wdt>::enable());
     }
@@ -133,6 +136,17 @@ struct DebugUartConfig {
     static constexpr auto isrPriority
       = 3;   // below the ADC (1) and the EIC (2): the heater timing first
 };
+
+/// The buzzer's tone (Buzzer.hpp).
+struct BuzzerConfig {
+    static constexpr unsigned instance    = 0;
+    static constexpr unsigned output      = 7;
+    static constexpr auto     pinLocation = Pin::piezo{};
+    static constexpr auto     clockSpeed
+      = mp_units::delta<mp_units::si::hertz>(std::uint32_t{clockSpeedValue});
+};
+
+using BuzzerTone = Kvasir::Tcc::Tone<BuzzerConfig>;
 
 struct I2CConfig {
     static constexpr auto clockSpeed = clockSpeedValue / 32;
@@ -208,7 +222,6 @@ struct PinConfig {
       action(Kvasir::Io::Action::PinFunction<1>{}, HW::Pin::VRef{}),
       action(Kvasir::Io::Action::PinFunction<1>{}, HW::Pin::TempSense{}),
       action(Kvasir::Io::Action::PinFunction<1>{}, HW::Pin::CurrentSense{}),
-      //makeOutput(HW::Pin::piezo{})
 
       // Tip 1 selected from the start - its switch and its thermocouple switch high through
       // makeOutputInitHigh: a set() of a pin in this same list does not work since SAM makeOutput writes
@@ -222,7 +235,7 @@ struct PinConfig {
     // The safe state (Hook::SafeState): every heater and tip switch off - b10 too, which heat<true>() drives with
     // tipComSw (it was missing until 2026-10-30). Every fatal path runs it (the image's fatal start,
     // ApplicationConfig.hpp), and main() does when it gives up. PORT writes only; PORT's bus clock is on from reset
-    // (D21 DS 16.8.9 APBBMASK, reset 0x7F).
+    // (D21 DS 16.8.9 APBBMASK, reset 0x7F). The buzzer's pin is taken back from its timer: silent, its FET off.
     static void safeState() {
         apply(clear(HW::Pin::b10{}),
               clear(HW::Pin::Tip1Sw{}),
@@ -235,7 +248,7 @@ struct PinConfig {
               clear(HW::Pin::Tip3TcSw1{}),
               clear(HW::Pin::Tip3TcSw2{}),
               clear(HW::Pin::SleepSw{}),
-              clear(HW::Pin::piezo{}),
+              BuzzerTone::safeActions,
               clear(HW::Pin::select_24_48{}),
               clear(HW::Pin::TrafoTemp{}));
     }

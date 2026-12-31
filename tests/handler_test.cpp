@@ -65,8 +65,8 @@ int main() {
     Test::testCase("the raw counts a host's editor uses");
     {
         auto const v = Remote::defaults();
-        Test::check(Remote::rawAt(v, Remote::kp) == 800 && Remote::view(Remote::kp).decimals == 3
-                      && Remote::view(Remote::tau).fallback == 100
+        Test::check(Remote::rawAt(v, Remote::kp) == 300 && Remote::view(Remote::kp).decimals == 3
+                      && Remote::view(Remote::tau).fallback == 400
                       && Remote::view(Remote::standby).unit == "s",
                     "counts and decimals");
         auto const big = Remote::tunableAt(Remote::sleep, -5);

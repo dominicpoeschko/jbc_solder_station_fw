@@ -6,9 +6,11 @@
 //
 //   TopBar        the link, the state, the LED, the uptime and the 1 h latch
 //   TabBar        the pages (a click picks one), what is forced, Refresh and Quit
-//   IronCard      the tip: big digits, setpoint, knob, heater, PID, duty
-//   ChartCard     the temperature and duty graphs, the window's choice
+//   IronCard      the tip: big digits (tweezers: both arms'), power, current, setpoint, knob, heater, PID, duty
+//   ToolsCard     what is plugged in where; two clicks on a row heat that connector
+//   ChartCard     the temperature and whichever graphs are chosen below it, the window's choice
 //   TuneCard      the tunables (a click marks one, a click on the marked one edits it), their buttons
+//   EventsCard    what happened: tools, faults, states, heat-up times
 //   TextCard      a card of key/value rows (diagnostics, the heater current) with a tool in its first line
 //   SuspectsCard  what a fault can mean (Suspects.hpp), a red banner when the heater cannot be switched off
 //   OutputsCard   the debug page: one toggle per output, the station's readback, Release all
@@ -138,7 +140,7 @@ inline void call(Picked const&      f,
 
 namespace Html {
     inline constexpr char topBar[] = R"html(
-<div class="bar"><span class="brand"> JBC </span><span class="dim"> station remote  </span><span class="{linkCls}">● {linkText}</span><span class="fill"></span><span class="pill {stateCls}"> {stateText} </span><span> </span><span class="swatch" style="background-color: {led};">  </span><span class="dim">  up </span><span>{uptime}</span><span class="dim">  latch in </span><span class="{latchCls}">{latchText}</span><span> </span><progress value="{latchUsed}" max="3600" width="14" /><span class="warn">{resetText}</span></div>
+<div class="bar"><span class="brand"> JBC </span><span class="dim"> station remote  </span><span class="{linkCls}">● {linkText}</span><span class="fill"></span><span class="pill {stateCls}"> {stateText} </span><span> </span><span class="swatch" style="background-color: {led};">  </span><span class="digits"> {digits} </span><span> {ledText}</span><span class="dim">  up </span><span>{uptime}</span><span class="dim">  latch in </span><span class="{latchCls}">{latchText}</span><span> </span><progress value="{latchUsed}" max="3600" width="14" /><span class="warn">{resetText}</span></div>
 <style>
   self { height: 1; flex-shrink: 0; white-space: pre; }
   .bar { display: flex; height: 1; width: 100%; min-width: 0; white-space: pre; overflow: hidden; padding: 0 1;
@@ -151,6 +153,7 @@ namespace Html {
   .pill.remove { background-color: var(--remove); }
   .pill.shutdown { background-color: var(--bad); color: var(--bright); }
   .swatch { width: 2; }
+  .digits { font-weight: bold; color: var(--bad); background-color: var(--bg); }
 )html";
 }   // namespace Html
 
@@ -161,6 +164,8 @@ public:
     std::string stateText{"-"};
     std::string stateCls;
     std::string led{"rgb(40, 40, 40)"};
+    std::string digits{"   "};   // the station's display
+    std::string ledText;         // what its LED says
     std::string uptime{"-"};
     std::string latchText{"-"};
     std::string latchCls{"muted"};
@@ -173,6 +178,8 @@ public:
         Import("stateText", &TopBar::stateText);
         Import("stateCls", &TopBar::stateCls);
         Import("led", &TopBar::led);
+        Import("digits", &TopBar::digits);
+        Import("ledText", &TopBar::ledText);
         Import("uptime", &TopBar::uptime);
         Import("latchText", &TopBar::latchText);
         Import("latchCls", &TopBar::latchCls);
@@ -229,7 +236,8 @@ namespace Html {
     inline constexpr char ironCard[] = R"html(
 <div class="card"><div class="frame">
   <div class="readout">
-    <div class="big-col"><span class="big {tipCls}">{tipBig}</span><span class="muted">{spread}</span></div>
+    <div class="big-col {bigCls}"><span class="big {tipCls}">{tipBig}</span><span class="load">{load}</span><span class="muted">{spread}</span></div>
+    <if condition="{hasB}"><div class="big-col two"><span class="big {tipBCls}">{tipBBig}</span><span class="load">{loadB}</span><span class="arm-b">arm B</span></div></if>
     <div class="side">
       <div class="line"><span class="ik">setpoint</span><span class="v">{setText}</span></div>
       <div class="line"><span class="ik">knob</span><span class="v {knobCls}">{knobText}</span></div>
@@ -245,7 +253,9 @@ namespace Html {
   self { flex-shrink: 0; white-space: pre; }
   .readout { display: flex; }
   .big-col { display: flex; flex-direction: column; width: 26; flex-shrink: 0; margin-right: 3; }
+  .big-col.two { width: 19; margin-right: 1; }
   .big { font-weight: bold; white-space: pre; }
+  .load { color: var(--bright); }
   .side { display: flex; flex-direction: column; flex-grow: 1; min-width: 0; }
   .ik { width: 10; flex-shrink: 0; color: var(--muted); }
   .cold { color: var(--accent); }
@@ -259,7 +269,13 @@ class IronCard : public rtxui::Component<IronCard> {
 public:
     std::string tipBig;
     std::string tipCls{"cold"};
+    std::string bigCls;   // "two" with two arms
+    std::string load;     // "104 W  12.2 A"
     std::string spread;
+    bool        hasB{};   // tweezers' arm B
+    std::string tipBBig;
+    std::string tipBCls;
+    std::string loadB;
     std::string setText{"-"};
     std::string knobText{"-"};
     std::string knobCls;
@@ -274,7 +290,13 @@ public:
     IronCard() {
         Import("tipBig", &IronCard::tipBig);
         Import("tipCls", &IronCard::tipCls);
+        Import("bigCls", &IronCard::bigCls);
+        Import("load", &IronCard::load);
         Import("spread", &IronCard::spread);
+        Import("hasB", &IronCard::hasB);
+        Import("tipBBig", &IronCard::tipBBig);
+        Import("tipBCls", &IronCard::tipBCls);
+        Import("loadB", &IronCard::loadB);
         Import("setText", &IronCard::setText);
         Import("knobText", &IronCard::knobText);
         Import("knobCls", &IronCard::knobCls);
@@ -290,6 +312,81 @@ public:
     std::string_view view{Look::viewOf<Html::ironCard, Look::cardLooks, Look::styleEnd>};
 };
 
+// -- ToolsCard --------------------------------------------------------------------------------------------------------
+
+struct ToolLine {
+    std::string cls;   // "marked": the selected one
+    std::string where;
+    std::string what;
+    std::string whatCls;
+    std::string detail;
+
+    bool operator==(ToolLine const&) const = default;
+};
+
+inline void Fields(ToolLine const&   t,
+                   rtxui::FieldSink& out) {
+    out("cls", t.cls);
+    out("where", t.where);
+    out("what", t.what);
+    out("whatCls", t.whatCls);
+    out("detail", t.detail);
+}
+
+namespace Html {
+    inline constexpr char toolsCard[] = R"html(
+<div class="card"><div class="frame">
+  <for each="{rows}" as="r"><div class="pick {r.cls}" onclick="Pick({$index})"><span class="w-where">{r.where}</span><span class="w-what {r.whatCls}">{r.what}</span><span class="w-detail">{r.detail}</span></div></for>
+  <div class="line"><span class="{hintCls}">{hint}</span></div>
+</div><div class="legend">TOOLS</div></div>
+<style>
+  self { flex-shrink: 0; white-space: pre; }
+  .w-where { width: 11; flex-shrink: 0; }
+  .w-what { width: 19; flex-shrink: 0; }
+  .w-detail { flex-grow: 1; min-width: 0; overflow: hidden; color: var(--muted); }
+)html";
+}   // namespace Html
+
+class ToolsCard : public rtxui::Component<ToolsCard> {
+public:
+    std::vector<ToolLine> rows;
+    std::string           hint;
+    std::string           hintCls{"dim"};
+    Picked                picked;   // a click on rows[i]
+
+    ToolsCard() {
+        Import("rows", &ToolsCard::rows);
+        Import("hint", &ToolsCard::hint);
+        Import("hintCls", &ToolsCard::hintCls);
+        Import("Pick", [this](std::string const& arg) { call(picked, arg); });
+    }
+
+    std::string_view view{
+      Look::viewOf<Html::toolsCard, Look::cardLooks, Look::rowLooks, Look::styleEnd>};
+};
+
+// -- EventsCard -------------------------------------------------------------------------------------------------------
+
+namespace Html {
+    inline constexpr char eventsCard[] = R"html(
+<div class="card"><div class="frame">
+  <for each="{rows}" as="d"><div class="line"><span class="when">{d.key}</span><span class="v {d.cls}">{d.value}</span></div></for>
+</div><div class="legend">EVENTS (station time)</div></div>
+<style>
+  self { flex-shrink: 0; white-space: pre; }
+  .when { width: 10; flex-shrink: 0; color: var(--dim); }
+)html";
+}   // namespace Html
+
+class EventsCard : public rtxui::Component<EventsCard> {
+public:
+    std::vector<KeyValue> rows;
+
+    EventsCard() { Import("rows", &EventsCard::rows); }
+
+    std::string_view view{Look::viewOf<Html::eventsCard, Look::cardLooks, Look::styleEnd>};
+};
+
 // -- ChartCard --------------------------------------------------------------------------------------------------------
 
 namespace Html {
@@ -297,11 +394,10 @@ namespace Html {
     // a few hundred of them cost every render millions of instructions (kvasir-printer rtxui.md)
     inline constexpr char chartCard[] = R"html(
 <div class="card grow"><div class="frame grow">
-  <div class="tools"><span class="hot">━ tip  </span><span class="set">━ setpoint</span><span class="fill"></span><span class="dim">window </span><for each="{windows}" as="w"><button class="{w.cls}" onclick="Pick({$index})">{w.text}<span class="key">{w.key}</span></button></for></div>
-  <div class="chart"><for each="{chart}" as="r"><td class="{r.cls}">{r.text}</td></for></div>
-  <div class="line"><span class="label">HEATER DUTY</span><span class="dim">  heated half-cycles of all</span></div>
-  <div class="chart"><for each="{duty}" as="r"><td class="{r.cls}">{r.text}</td></for></div>
-</div><div class="legend">TEMPERATURE</div></div>
+  <div class="tools"><for each="{shown}" as="g"><button class="{g.cls}" onclick="Show({$index})">{g.text}<span class="key">{g.key}</span></button></for></div>
+  <div class="tools"><for each="{windows}" as="w"><button class="{w.cls}" onclick="Pick({$index})">{w.text}<span class="key">{w.key}</span></button></for></div>
+  <div class="chart"><for each="{runs}" as="r"><td class="{r.cls}">{r.text}</td></for></div>
+</div><div class="legend">GRAPHS</div></div>
 <style>
   self { display: flex; flex-direction: column; flex-grow: 1; min-height: 0; white-space: pre; }
   .card.grow { display: flex; flex-direction: column; flex-grow: 1; min-height: 0; }
@@ -310,21 +406,23 @@ namespace Html {
   .chart { white-space: pre; overflow: hidden; flex-shrink: 0; }
   .axis { color: var(--dim); }
   .tip { color: var(--hot); }
-  .duty { color: var(--ok); }
 )html";
 }   // namespace Html
 
 class ChartCard : public rtxui::Component<ChartCard> {
 public:
+    std::vector<Chip>
+      shown;   // the graphs below the temperature, each on or off; how the arms are shown
     std::vector<Chip> windows;   // 15 s .. 2 min, the shown one on
-    std::vector<Run>  chart;
-    std::vector<Run>  duty;
-    Picked            picked;   // a click on windows[i]
+    std::vector<Run>  runs;      // every graph, its head line first
+    Picked            toggled;   // a click on shown[i]
+    Picked            picked;    // a click on windows[i]
 
     ChartCard() {
+        Import("shown", &ChartCard::shown);
         Import("windows", &ChartCard::windows);
-        Import("chart", &ChartCard::chart);
-        Import("duty", &ChartCard::duty);
+        Import("runs", &ChartCard::runs);
+        Import("Show", [this](std::string const& arg) { call(toggled, arg); });
         Import("Pick", [this](std::string const& arg) { call(picked, arg); });
     }
 

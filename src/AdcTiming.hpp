@@ -36,10 +36,11 @@ static_assert(clockHz >= 30'000 && clockHz <= 2'100'000,
               "f_CLK_ADC 30..2100 kHz (SAM D21 Table 37-24)");
 
 inline constexpr std::uint8_t samplen = 4;
-/// 4 since 2026-11-09 (dominic: "measure as close as possible to the zero crossing, otherwise you only measure
-/// garbage"): 27 us after the crossing, the window of the original 16 samples at 6 MHz; 64 spread one result over
-/// 0..427 us, where the heater winding's potential the cartridge rides on is no longer near zero.
-inline constexpr std::uint32_t samples = 4;
+/// 64, together with a pause in the heat before each reading that counts (now HeatFrame.hpp; both compared on the station, 2026-12-29, one C245, notes/bench.md):
+/// after an unheated half-cycle 1.0 °C RMS a conversion against 5.2 °C with 4 samples (the setting from 2026-11-09 until
+/// then, to measure as close to the crossing as possible), and half the overshoot. 64 without the pause read tens of
+/// degrees wrong after a heated half-cycle, as 4 did.
+inline constexpr std::uint32_t samples = 64;
 static_assert(samples == 4 || samples == 64,
               "Temp::adcinit writes SAMPLENUM for these two");
 

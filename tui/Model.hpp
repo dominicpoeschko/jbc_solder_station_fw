@@ -6,8 +6,10 @@
 //
 // The station is the truth: everything shown is what it reported last. A command shows only as
 // "sent" until its Ack names it.
+#include "FrontView.hpp"
 #include "Suspects.hpp"
 #include "TipGuard.hpp"
+#include "Tools.hpp"
 #include "remote/Protocol.hpp"
 #include "remote/Tunables.hpp"
 
@@ -19,6 +21,7 @@
 #include <cstdio>
 #include <deque>
 #include <format>
+#include <numbers>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -419,6 +422,16 @@ public:
 
     [[nodiscard]] bool forcing() const { return mask_ != 0; }
 
+    /// The connector the station heats (its tunable): what its outputs are while nothing forces them.
+    void setChannel(std::uint8_t c) { idle_ = Protocol::idleOutputs(c); }
+
+    /// The tip heats at full power by what is forced: tipComSw high with a tip switch closed (forced, or as the
+    /// station keeps it).
+    [[nodiscard]] bool heats() const {
+        auto const pins = static_cast<std::uint16_t>((idle_ & ~mask_) | values_);
+        return (pins & Protocol::tipComSw) != 0 && (pins & Protocol::tipSwitches) != 0;
+    }
+
     [[nodiscard]] bool armed() const { return armed_.has_value(); }
 
     /// Output i's next click sends it high.
@@ -430,7 +443,7 @@ public:
     [[nodiscard]] Asked next(std::size_t i) const {
         auto const bit  = static_cast<std::uint16_t>(1U << i);
         auto const now  = asked(i);
-        bool const idle = (Protocol::idleOutputs & bit) != 0;
+        bool const idle = (idle_ & bit) != 0;
         if(now == Asked::station) { return idle ? Asked::low : Asked::high; }
         return now == Asked::high ? Asked::low : Asked::high;
     }
@@ -495,6 +508,7 @@ private:
         values_ = static_cast<std::uint16_t>(a == Asked::high ? values_ | bit : values_ & ~bit);
     }
 
+    std::uint16_t              idle_{Protocol::idleOutputs(1)};
     std::uint16_t              mask_{};
     std::uint16_t              values_{};
     std::optional<std::size_t> armed_;   // the output whose next click sends it high
@@ -514,6 +528,24 @@ struct OutputRow {
     bool             mismatch{};    ///< the tui forces a level the pin does not read back (yet)
 };
 
+/// A heat current's peak in A.
+inline double peakAmps(Protocol::HeatCurrent const& c) {
+    return c.peak.in<double>(Protocol::si::ampere).numerical_value_in(Protocol::si::ampere);
+}
+
+using Watts = mp_units::quantity<Protocol::si::watt, double>;
+
+/// The mean heating power over `halfCycles` half-cycles of which `c`'s heated: a full sine half-wave each, the current
+/// as measured, the voltage the winding's nominal one (24 or 48 V: the station does not measure it).
+inline Watts heatPower(Protocol::HeatCurrent const& c,
+                       bool                         supply48,
+                       unsigned                     halfCycles) {
+    if(halfCycles == 0) { return {}; }
+    double const volts = supply48 ? 48.0 : 24.0;
+    return volts * peakAmps(c) / std::numbers::sqrt2 * c.halfCycles / halfCycles
+         * Protocol::si::watt;
+}
+
 /// One Telemetry as the graphs keep it.
 struct Sample {
     Protocol::DeciDegC      tip;
@@ -523,6 +555,63 @@ struct Sample {
     Protocol::HalfCycles100 pid;
     std::uint8_t            halfCycles;
     std::uint8_t            heatedCycles;
+    // tweezers' arm B: tipB none without them
+    std::optional<Protocol::DeciDegC>    tipB{};
+    Protocol::HalfCycles100              pidB{};
+    std::array<Protocol::HeatCurrent, 2> current{};   ///< the one tip's or arm A's, arm B's
+    bool                                 supply48{};
+};
+
+/// Something that happened, for the event list.
+struct Event {
+    Protocol::Uptime at;   ///< the station's clock
+    std::string      text;
+    std::string      cls;   ///< "bad", "warn", "good" or ""
+
+    bool operator==(Event const&) const = default;
+};
+
+inline constexpr std::size_t eventsKept = 100;
+
+/// How long a tip takes to its setpoint: from a rise of the setpoint until the reading is within `reached` of it.
+class HeatUp {
+public:
+    static constexpr int leastDegrees   = 20;   // a smaller step is not worth a line
+    static constexpr int reachedDegrees = 5;
+
+    struct Done {
+        Protocol::DeciDegC            from;
+        Protocol::DeciDegC            to;
+        std::chrono::duration<double> took;
+    };
+
+    /// Not heating now: the next reading without that begins anew.
+    void drop() {
+        startedAt_.reset();
+        setpoint_ = Protocol::DeciDegC{};
+    }
+
+    std::optional<Done> update(Protocol::DeciDegC tip,
+                               Protocol::DeciDegC setpoint,
+                               TimePoint          now) {
+        if(setpoint != setpoint_) {
+            startedAt_.reset();
+            if(setpoint - tip >= degreesDiff(leastDegrees)) {
+                startedAt_ = now;
+                from_      = tip;
+            }
+            setpoint_ = setpoint;
+        }
+        if(!startedAt_ || setpoint - tip > degreesDiff(reachedDegrees)) { return std::nullopt; }
+        Done const d{.from = from_, .to = setpoint, .took = now - *startedAt_};
+        startedAt_.reset();
+        return d;
+    }
+
+private:
+    Protocol::DeciDegC       setpoint_{};
+    Protocol::DeciDegC       from_{};
+    std::optional<TimePoint> startedAt_;
 };
 
 class Model {
@@ -603,6 +692,27 @@ public:
     }
 
     [[nodiscard]] std::deque<Sample> const& history() const { return history_; }
+
+    /// What the station knows about the tools plugged in.
+    [[nodiscard]] std::optional<Protocol::Tools> const& tools() const { return tools_; }
+
+    /// What happened, the newest first.
+    [[nodiscard]] std::deque<Event> const& events() const { return events_; }
+
+    /// Tweezers are heated: two temperatures.
+    [[nodiscard]] bool twoArms() const { return telemetry_ && telemetry_->armB; }
+
+    /// Nothing heats whatever the setpoint says: the gains in use are 0.
+    [[nodiscard]] bool gainsAreZero() const {
+        return tunables_ && Remote::rawAt(*tunables_, Remote::kp) == 0
+            && Remote::rawAt(*tunables_, Remote::ki) == 0;
+    }
+
+    /// The connector to heat, as its tunable (Tools.hpp selectionWarning first: it can start to heat).
+    [[nodiscard]] std::optional<Protocol::SetTunable> selectChannel(std::uint8_t selection) {
+        if(selection < 1 || selection > Protocol::selections) { return std::nullopt; }
+        return set(Remote::channel, selection);
+    }
 
     /// Station resets seen (uptime went back) since the remote started, and when the last was.
     [[nodiscard]] unsigned resets() const { return resets_; }
@@ -738,8 +848,13 @@ public:
         return backupFail_;
     }
 
+    /// The connector the station heats; 1 until it said.
+    [[nodiscard]] std::uint8_t channel() const {
+        return tunables_ ? Protocol::channelNumber(tunables_->channel) : std::uint8_t{1};
+    }
+
     [[nodiscard]] Suspects suspects() const {
-        return Tui::suspects(status_, diagnostics_, backupFail_);
+        return Tui::suspects(status_, diagnostics_, backupFail_, channel());
     }
 
     // -- the tunables editor -----------------------------------------------------------------
@@ -828,18 +943,31 @@ public:
                           unsigned{t->halfCycles},
                           unsigned{t->rawTemp},
                           unsigned{t->rawCurrent});
-        } else if(auto const* s = std::get_if<Protocol::Status>(&report)) {
+            // the heated half-cycles' mean peak current and how many ("+": at the ADC's end, more than it says)
+            auto const peak = [](Protocol::HeatCurrent const& c) {
+                return std::format("{:.2f}{}/{}", peakAmps(c), c.clipped ? "+" : "", c.halfCycles);
+            };
+            auto text = std::string{line} + " peak=" + peak(t->current);
+            if(t->armB) {
+                text += " tipB=" + deciC(t->armB->tip) + " pidB=" + formatPid(t->armB->pid)
+                      + " peakB=" + peak(t->armB->current);
+            }
+            return text;
+        }
+        if(auto const* s = std::get_if<Protocol::Status>(&report)) {
             std::snprintf(line,
                           sizeof(line),
-                          "status state=%s adc=%s flags=0x%02x preset=%u led=%u,%u,%u uptime=%llu "
+                          "status state=%s adc=%s flags=0x%02x preset=%u led=%s show='%s'%s "
+                          "sound=%s uptime=%llu "
                           "latchIn=%u tipFault=%u forced=%s out=%s",
                           std::string{name(s->state)}.c_str(),
                           std::string{name(s->adc)}.c_str(),
                           unsigned{s->flags},
                           wholeDegrees(s->preset),
-                          unsigned{s->ledR},
-                          unsigned{s->ledG},
-                          unsigned{s->ledB},
+                          std::string{name(s->front.led)}.c_str(),
+                          digits(s->front).c_str(),
+                          s->front.blink ? "(blinks)" : "",
+                          std::string{name(s->sound)}.c_str(),
                           static_cast<unsigned long long>(s->uptime.count()),
                           unsigned{s->latchIn.count()},
                           unsigned{s->tipFault},
@@ -913,6 +1041,8 @@ public:
                           formatOffset(c->value.offset).c_str(),
                           c->calibrated ? 1 : 0,
                           c->pending ? 1 : 0);
+        } else if(auto const* w = std::get_if<Protocol::Tools>(&report)) {
+            return toolsLine(*w);
         } else if(auto const* a = std::get_if<Protocol::Ack>(&report)) {
             std::snprintf(line,
                           sizeof(line),
@@ -932,16 +1062,93 @@ private:
         return Protocol::SetTunable{.seq = seq, .value = Remote::tunableAt(index, value)};
     }
 
-    void take(Protocol::Telemetry const& t,
+    void event(std::string text,
+               std::string cls = "") {
+        events_.push_front(Event{.at   = status_ ? status_->uptime : Protocol::Uptime{},
+                                 .text = std::move(text),
+                                 .cls  = std::move(cls)});
+        while(events_.size() > eventsKept) { events_.pop_back(); }
+    }
+
+    /// The heat-up times: not while a fault holds the heater or nothing is plugged in.
+    void heatUps(Protocol::Telemetry const& t,
+                 TimePoint                  now) {
+        if((status_ && status_->tipFault != 0) || gainsAreZero()) {
+            for(auto& h : heatUp_) { h.drop(); }
+            return;
+        }
+        auto const one = [&](HeatUp& h, Protocol::DeciDegC tip, std::string_view who) {
+            if(auto const d = h.update(tip, t.setpoint, now)) {
+                event(std::format("{}{:.0f} to {:.0f} °C in {:.1f} s",
+                                  who,
+                                  degrees(d->from),
+                                  degrees(d->to),
+                                  d->took.count()),
+                      "good");
+            }
+        };
+        one(heatUp_[0], t.tip, t.armB ? "arm A: " : "");
+        if(t.armB) { one(heatUp_[1], t.armB->tip, "arm B: "); }
+    }
+
+    void take(Protocol::Tools const& t,
               TimePoint) {
+        auto const was = tools_;
+        tools_         = t;
+        if(!was || was->selected != t.selected) {
+            event(std::format("CH{} {} selected", t.selected, connectorName(t.selected)));
+            if(was) { return; }   // its state starts anew
+        }
+        using Protocol::Socket;
+        auto const plugged = [&](std::string_view where, Socket before, Socket now) {
+            if(now == before || now == Socket::unknown) { return; }
+            if(now == Socket::tool) {
+                event(std::format("{}: a tool", where));
+            } else if(before == Socket::tool) {
+                event(std::format("{}: empty", where));
+            }
+        };
+        for(std::uint8_t c = 1; c <= Protocol::channels; ++c) {
+            bool const armA
+              = t.selected == Protocol::tweezers && c == Protocol::connector(t.selected);
+            plugged(armA ? std::string{"J9 arm A"} : std::string{connectorName(c)},
+                    was ? was->sockets[c - 1U] : Socket::unknown,
+                    t.sockets[c - 1U]);
+        }
+        if(t.selected == Protocol::tweezers) {
+            plugged("J9 arm B", was ? was->armB : Socket::unknown, t.armB);
+            return;
+        }
+        if(t.type != (was ? was->type : Cartridge::Type::unknown)
+           && t.type != Cartridge::Type::unknown)
+        {
+            event(std::format("{}: a {} (drew {})",
+                              connectorName(t.selected),
+                              Cartridge::name(t.type),
+                              amps(t.namedBy)),
+                  "good");
+        }
+        if(t.supply48 != (was && was->supply48)) { event(t.supply48 ? "48 V on" : "back to 24 V"); }
+    }
+
+    void take(Protocol::Telemetry const& t,
+              TimePoint                  now) {
         telemetry_ = t;
-        history_.push_back(Sample{.tip          = t.tip,
-                                  .tipMin       = t.tipMin,
-                                  .tipMax       = t.tipMax,
-                                  .setpoint     = t.setpoint,
-                                  .pid          = t.pid,
-                                  .halfCycles   = t.halfCycles,
-                                  .heatedCycles = t.heatedCycles});
+        heatUps(t, now);
+        history_.push_back(Sample{
+          .tip          = t.tip,
+          .tipMin       = t.tipMin,
+          .tipMax       = t.tipMax,
+          .setpoint     = t.setpoint,
+          .pid          = t.pid,
+          .halfCycles   = t.halfCycles,
+          .heatedCycles = t.heatedCycles,
+          .tipB         = t.armB ? std::optional{t.armB->tip}
+                      : std::nullopt,
+          .pidB         = t.armB ? t.armB->pid : Protocol::HalfCycles100{},
+          .current      = {t.current, t.armB ? t.armB->current : Protocol::HeatCurrent{}},
+          .supply48     = tools_ && tools_->supply48
+        });
         while(history_.size() > historyLength) { history_.pop_front(); }
     }
 
@@ -954,8 +1161,27 @@ private:
             handGone("the station reset");
             stuckDiagnostics_ = 0;
             backupFail_.reset();
+            tools_.reset();
+            heatUp_ = {};
+            status_ = s;
+            event("the station started again", "warn");
+            return;
         }
-        status_ = s;
+        auto const was = status_;
+        status_        = s;
+        if(was && was->state != s.state) {
+            event(std::format("{} -> {}", name(was->state), name(s.state)));
+        }
+        auto const before = was ? was->tipFault : std::uint8_t{0};
+        if(s.tipFault == before) { return; }
+        if(s.tipFault != 0) {
+            // the name and what it says, without what to do (the SUSPECTS card has it)
+            std::string text{tipFaultText(s.tipFault)};
+            event(text.substr(0, text.find_first_of(":(;")),
+                  (s.flags & Protocol::Flag::tipNotHeating) != 0 ? "bad" : "warn");
+        } else {
+            event(std::format("Er{} is gone", before), "good");
+        }
     }
 
     void take(Protocol::Diagnostics const& d,
@@ -978,7 +1204,8 @@ private:
     void take(Protocol::Tunables const& t,
               TimePoint) {
         tunables_ = t.values;
-        stored_   = t.stored;
+        hand_.setChannel(channel());
+        stored_ = t.stored;
     }
 
     void take(Protocol::TipCalibration const& c,
@@ -1077,6 +1304,9 @@ private:
     std::optional<Protocol::Telemetry>      telemetry_;
     std::optional<Protocol::TipCalibration> calibration_;
     std::deque<Sample>                      history_;
+    std::optional<Protocol::Tools>          tools_;
+    std::deque<Event>                       events_;
+    std::array<HeatUp, 2>                   heatUp_{};
     unsigned                                resets_{};
     std::optional<TimePoint>                lastReset_;
 

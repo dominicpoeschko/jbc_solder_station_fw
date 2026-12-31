@@ -6,6 +6,7 @@
 // telemetryPeriod. A link nobody reads drops its reports (Link.hpp); the station never waits for a
 // host, and nothing a host sends can switch the heater on or reach the 1 h latch.
 #include "../ApplicationConfig.hpp"
+#include "../HeatedSocket.hpp"
 #include "../MetricUnits.hpp"
 #include "../TimingConfig.hpp"
 #include "Handler.hpp"
@@ -102,8 +103,18 @@ public:
             pending_ |= wantTunables;
         }
 
+        if(app.soundKey_) {   // the long press: off, or as loud as before
+            app.soundKey_ = false;
+            loudBefore_   = values_.sound != Protocol::silent ? values_.sound : loudBefore_;
+            values_.sound = values_.sound == Protocol::silent ? loudBefore_ : Protocol::silent;
+            TempEeeprom::value().values.sound = values_.sound;
+            TempEeeprom::writeValue();   // a refusal is retried from main's loop
+            pending_ |= wantTunables;
+        }
+
         serve(probe_, app);
         serve(uart_, app);
+        if(app.heaterManager.askJ9Again()) { select(app, Protocol::tweezers); }
         // a refused calibration write is retried here (TempEeeprom's from main's loop)
         CalEeprom::turn();
 
@@ -118,6 +129,7 @@ public:
             auto const w   = app.heaterManager.take();
             telemetry_     = telemetry(app, w);
             pending_ |= wantTelemetry;
+            takeTools(app);
             // raw: the single tip conversions of the window (16 samples summed), step: the largest jump between two
             // in a row in °C - a reading that alternates with the mains polarity shows here (TipGuard Er10)
             UC_LOG_T("tip {} set {} duty {}/{} raw {}..{} step {}",
@@ -141,7 +153,7 @@ public:
         }
         if(now >= nextDiagnostics_) {
             nextDiagnostics_ = now + diagnosticsPeriod;
-            pending_ |= wantDiagnostics;
+            pending_ |= wantDiagnostics | wantTools;
             // the tip's 1 Hz metrics, one line a turn from the next turn on (logTip)
             tipStats_ = app.heaterManager.takeStats();
             tipLines_ = tipLineCount;
@@ -162,6 +174,11 @@ public:
         }
     }
 
+    /// What is plugged in, for the front (10 Hz), and how loud it may be.
+    [[nodiscard]] Protocol::Tools const& tools() const { return tools_; }
+
+    [[nodiscard]] Protocol::Loudness loudness() const { return values_.sound; }
+
     /// The main loop's turn time, for Diagnostics: kept in clock ticks, made microseconds only for the report.
     void noteTurn(typename Clock::duration d) { maxTurn_ = std::max(maxTurn_, d); }
 
@@ -172,7 +189,8 @@ private:
         wantStatus      = 1U << 2,
         wantDiagnostics = 1U << 3,
         wantCalibration = 1U << 4,
-        wantTelemetry   = 1U << 5,
+        wantTools       = 1U << 5,
+        wantTelemetry   = 1U << 6,
     };
 
     /// The tip's 1 Hz metric lines (kvasir-bench metrics.md), one a turn: the calibration in use, the polarity offset
@@ -268,7 +286,7 @@ private:
         }
         side.ack = out.ack;
         if(out.sendAll) {
-            side.want |= wantTunables | wantStatus | wantDiagnostics | wantCalibration;
+            side.want |= wantTunables | wantStatus | wantDiagnostics | wantCalibration | wantTools;
             return;
         }
         if(out.calibrate) {
@@ -283,8 +301,11 @@ private:
             pending_ |= wantCalibration;
         }
         if(out.force) {
-            // the transformer over its limit: nothing forced (Temp::turn would release it at once)
-            if(out.forceMask != 0 && app.heaterManager.inhibited.load(std::memory_order_relaxed)) {
+            // the transformer over its limit: nothing forced (Temp::turn would release it at once); tweezers: no heat by hand
+            if(out.forceMask != 0
+               && (app.heaterManager.inhibited.load(std::memory_order_relaxed)
+                   || !app.heaterManager.forceable(out.forceMask, out.forceValues)))
+            {
                 side.ack.code = Protocol::Ack::Code::refused;
             } else {
                 app.heaterManager.force(out.forceMask,
@@ -314,7 +335,53 @@ private:
         app.setSleepTemp(values_.sleep);
         app.setTimeouts(values_.standby, values_.sleepDelay);
         if(gainsOf(values_) != gainsOf(applied_)) { app.heaterManager.setGains(pidGains(values_)); }
+        if(values_.channel != applied_.channel) {
+            // J9 as it was found, or as tweezers until its readings say what is in it (J9Tool.hpp)
+            auto const wanted = Protocol::channelNumber(values_.channel);
+            auto const now    = app.heaterManager.channel;
+            select(app,
+                   Protocol::connector(wanted) != 3 ? wanted
+                   : Protocol::connector(now) == 3  ? now
+                                                    : Protocol::tweezers);
+        }
         applied_ = values_;
+    }
+
+    /// Another connector heats from now on; what the station chose itself shows in the tunable too.
+    void select(App&         app,
+                std::uint8_t channel) {
+        auto const was = app.heaterManager.channel;
+        app.heaterManager.setChannel(channel);
+        auto const now   = app.heaterManager.channel;   // latched: the old one
+        values_.channel  = Protocol::Channel{now, mp_units::one};
+        applied_.channel = values_.channel;
+        pending_ |= wantTunables;
+        if(now == was) { return; }
+        if(Protocol::connector(now) != Protocol::connector(was)) {
+            heated_.forget();
+            heatedB_.forget();
+        }
+        UC_LOG_I("channel {} selected: heater off, 24 V until its cartridge is named", now);
+    }
+
+    /// The connector follows the tool (10 Hz): J9 to the loop for what is in it; an empty one to the only other tool.
+    void followTool(App&                   app,
+                    J9Tool::Kind           kind,
+                    Protocol::Tools const& t) {
+        // the tip out of its handle, in the changer: its connector reads empty, but the tool is still there
+        if(latched_ || app.heaterManager.forcing() || app.heaterManager.tipRemove) { return; }
+        if(t.selected == Protocol::tweezers && kind == J9Tool::Kind::oneTip) {
+            UC_LOG_I("one tip in channel 3");
+            select(app, 3);
+            return;
+        }
+        // one arm of tweezers in J9 is a tool in J9
+        if(t.selected == Protocol::tweezers && t.armB == Protocol::Socket::tool) { return; }
+        auto const own = Protocol::connector(t.selected);
+        auto const to  = Protocol::onlyOther(t.sockets, own);
+        if(to == own) { return; }
+        UC_LOG_I("channel {} is empty, a tool in channel {}", own, to);
+        select(app, to == 3 ? Protocol::tweezers : to);
     }
 
     static auto gainsOf(Values const& v) { return std::tuple{v.kp, v.ki, v.kd, v.tau}; }
@@ -337,6 +404,7 @@ private:
         case wantStatus:      link.send(Protocol::Report{status_}); break;
         case wantDiagnostics: link.send(Protocol::Report{diagnostics(app)}); break;
         case wantCalibration: link.send(Protocol::Report{calibration()}); break;
+        case wantTools:       link.send(Protocol::Report{tools_}); break;
         default:              link.send(Protocol::Report{telemetry_}); break;
         }
     }
@@ -344,7 +412,13 @@ private:
     template<typename Window>
     Protocol::Telemetry telemetry(App&          app,
                                   Window const& w) {
-        auto const n = w.samples;
+        auto const                    n = w.samples;
+        std::optional<Protocol::ArmB> armB{};
+        if(w.armB) {
+            armB = Protocol::ArmB{.tip     = deci(w.armB->reading),
+                                  .pid     = w.armB->pidOut,
+                                  .current = heatCurrent(w.heat[1])};
+        }
         return Protocol::Telemetry{
           .tip          = n == 0 ? deci(app.heaterManager.temp())
                                  : deci(TipReading::centi(TipReading::count(w.sum) / n)),
@@ -356,7 +430,54 @@ private:
           .pid          = w.pidOut,
           .halfCycles   = n,
           .heatedCycles = w.heated,
+          .current      = heatCurrent(w.heat[0]),
+          .armB         = armB,
         };
+    }
+
+    template<typename Heat>
+    static Protocol::HeatCurrent heatCurrent(Heat const& h) {
+        if(h.halfCycles == 0) { return {}; }
+        return {.peak       = milliAmps16(h.sum / std::int32_t{h.halfCycles}),
+                .halfCycles = h.halfCycles,
+                .clipped    = h.clipped};
+    }
+
+    /// Every telemetryPeriod: HeatedSocket counts its calls. A frame of its own, gone before the turn's deeper calls: inlined it
+    /// stays on the main loop's stack for good.
+    [[gnu::noinline]] void takeTools(App& app) {
+        auto const now = app.heaterManager.toolsNow();
+        auto const sel = Protocol::channelNumber(applied_.channel);
+        bool const two = sel == Protocol::tweezers;
+        heated_.update(now.openA);
+        heatedB_.update(now.openB);
+        Protocol::Tools t{};
+        t.selected = sel;
+        for(std::uint8_t c = 1; c <= Protocol::channels; ++c) {
+            bool const own    = c == Protocol::connector(sel);
+            t.sockets[c - 1U] = own ? heated_.state() : now.others.socket(c);
+            if(!own && t.sockets[c - 1U] == Protocol::Socket::tool) {
+                t.readings[c - 1U] = deci(now.others.reading(c));
+            }
+        }
+        if(two) { t.armB = heatedB_.state(); }
+        t.type     = !two                               ? now.cartridge.type
+                   : now.kind == J9Tool::Kind::tweezers ? Cartridge::Type::c120
+                                                        : Cartridge::Type::unknown;
+        t.supply48 = now.on48;
+        if(!two && t.type != Cartridge::Type::unknown) {
+            t.namedBy = milliAmps16(now.cartridge.namedBy);
+        }
+        if(!sameTools(t, tools_)) { pending_ |= wantTools; }
+        tools_ = t;
+        followTool(app, now.kind, t);
+    }
+
+    /// A change worth a report of its own; the readings go with the 1 Hz one.
+    static bool sameTools(Protocol::Tools const& a,
+                          Protocol::Tools const& b) {
+        return a.selected == b.selected && a.sockets == b.sockets && a.armB == b.armB
+            && a.type == b.type && a.supply48 == b.supply48;
     }
 
     /// What sameStatus() compares; stamp() adds the clocks and the pins of one that is sent.
@@ -364,13 +485,13 @@ private:
         auto const&  t     = app.heaterManager;
         std::uint8_t flags = 0;
         if(t.heaterOn) { flags |= Protocol::Flag::heaterOn; }
-        if(t.tip1Sleep) { flags |= Protocol::Flag::tipInSleep; }
-        if(t.tip1Remove) { flags |= Protocol::Flag::tipRemoved; }
+        if(t.tipSleep) { flags |= Protocol::Flag::tipInSleep; }
+        if(t.tipRemove) { flags |= Protocol::Flag::tipRemoved; }
         if(latched_) { flags |= Protocol::Flag::latched; }
         if(App::knob(app.preSetTemp_) != app.solderTemp_) { flags |= Protocol::Flag::presetDirty; }
-        if(t.guard.latched()) {
+        if(t.latched()) {
             flags |= Protocol::Flag::tipNotHeating;
-        } else if(t.guard.fault() != TipFault::none) {
+        } else if(t.fault() != TipFault::none) {
             flags |= Protocol::Flag::tipHeld;
         }
         if(t.inhibited.load(std::memory_order_relaxed)) { flags |= Protocol::Flag::transformerHot; }
@@ -378,13 +499,12 @@ private:
           .state    = static_cast<Protocol::State>(app.state()),
           .adc      = static_cast<Protocol::AdcState>(t.s),
           .flags    = flags,
-          .ledR     = app.led_.r,
-          .ledG     = app.led_.g,
-          .ledB     = app.led_.b,
+          .front    = app.shown_,
+          .sound    = app.sound_,
           .preset   = App::knob(app.preSetTemp_),
           .uptime   = {},
           .latchIn  = {},
-          .tipFault = static_cast<std::uint8_t>(t.guard.fault()),
+          .tipFault = static_cast<std::uint8_t>(t.fault()),
           .forced   = t.forcedMask.load(std::memory_order_relaxed),
           .outputs  = 0,
         };
@@ -409,9 +529,8 @@ private:
     /// links' bytes and their CRCs) - every Status still carries it.
     static bool sameStatus(Protocol::Status const& a,
                            Protocol::Status const& b) {
-        return a.state == b.state && a.flags == b.flags && a.ledR == b.ledR && a.ledG == b.ledG
-            && a.ledB == b.ledB && a.preset == b.preset && a.tipFault == b.tipFault
-            && a.forced == b.forced;
+        return a.state == b.state && a.flags == b.flags && a.front == b.front && a.sound == b.sound
+            && a.preset == b.preset && a.tipFault == b.tipFault && a.forced == b.forced;
     }
 
     /// mA (TipGuard's 32 bits) as the wire's 16, clamped (the sensor gives +-20 A).
@@ -444,8 +563,8 @@ private:
     /// What Er9 tripped on, while it holds (it latches).
     static std::optional<Protocol::StuckSwitch> stuck(App& app) {
         auto const& h = app.heaterManager;
-        if(h.guard.fault() != TipFault::stuckOn) { return std::nullopt; }
-        auto const s     = h.guard.stuckSwitch();
+        if(h.fault() != TipFault::stuckOn) { return std::nullopt; }
+        auto const s     = h.faultGuard().stuckSwitch();
         auto const small = [](std::uint32_t n) {
             return static_cast<std::uint8_t>(std::min<std::uint32_t>(n, 0xFF));
         };
@@ -495,8 +614,12 @@ private:
     Side<UartLink>           uart_{};
     Values                   values_{defaults()};
     Values                   applied_{defaults()};
+    Protocol::Loudness       loudBefore_{Protocol::loudest};   // the long press brings it back
     Protocol::Telemetry      telemetry_{};
     Protocol::Status         status_{};
+    Protocol::Tools          tools_{};
+    HeatedSocket             heated_{};   // the one tip's or arm A's
+    HeatedSocket             heatedB_{};
     bool                     fusesOk_;
     Protocol::ResetCause     resetCause_;
     bool                     latched_{};

@@ -4,9 +4,11 @@
 // once - uc_log's "control" duplex channel over the probe (uc_log_printer serves it as
 // <build>/rtt_log/<target>/duplex.0.sock) and SERCOM1's USART on the debug pins PA18/PA19,
 // 115200 8N1. Shared by the firmware, the host and the tests: nothing but the standard library, mp-units,
-// aglio, Tunables.hpp and TipReading.hpp (the tip calibration) in here. Every quantity carries its unit in its type (remote/Units.hpp; aglio sends their
+// aglio, Tunables.hpp, TipReading.hpp (the tip calibration) and Cartridge.hpp (its types) in here. Every quantity carries its unit in its type (remote/Units.hpp; aglio sends their
 // number, AGLIO_USE_MP_UNITS, set by every build of this file).
+#include "../Cartridge.hpp"
 #include "../TipReading.hpp"
+#include "Front.hpp"
 #include "Outputs.hpp"
 #include "Tunables.hpp"
 #include "Units.hpp"
@@ -99,42 +101,72 @@ enum class AdcState : std::uint8_t {
     waitHeaterTurnOff
 };
 
+/// The heater current at the peaks of the half-cycles that heated since the last Telemetry.
+struct HeatCurrent {
+    MilliAmps16  peak;         ///< their mean, without its sign (0: none heated)
+    std::uint8_t halfCycles;   ///< how many
+    bool         clipped;      ///< one was at the ADC's end (+13.2 A): more than it says
+};
+
+/// Tweezers' second arm; the rest of the Telemetry is arm A's then, heatedCycles both arms'.
+struct ArmB {
+    DeciDegC tip;   ///< its last reading
+    HalfCycles100
+      pid;   ///< per hundred of a tenth of its share of the frame (0..1000 = nothing..full)
+    HeatCurrent current;
+};
+
 /// The heater loop since the last Telemetry, every Telemetry period: one ADC conversion of the tip
 /// a mains half-cycle.
 struct Telemetry {
-    DeciDegC      tip;   ///< mean of the half-cycles' tip temperatures
-    DeciDegC      tipMin;
-    DeciDegC      tipMax;
-    DeciDegC      setpoint;       ///< what the loop regulates to now (0 in standby/remove)
-    std::uint16_t rawTemp;        ///< the last tip ADC result
-    std::uint16_t rawCurrent;     ///< the last heater current ADC result
-    HalfCycles100 pid;            ///< the PID's output, 0..10 half-cycles
-    std::uint8_t  halfCycles;     ///< tip conversions in this period
-    std::uint8_t  heatedCycles;   ///< of those, with the heater on
+    DeciDegC            tip;   ///< mean of the half-cycles' tip temperatures
+    DeciDegC            tipMin;
+    DeciDegC            tipMax;
+    DeciDegC            setpoint;       ///< what the loop regulates to now (0 in standby/remove)
+    std::uint16_t       rawTemp;        ///< the last tip ADC result
+    std::uint16_t       rawCurrent;     ///< the last heater current ADC result
+    HalfCycles100       pid;            ///< the PID's output, 0..10 half-cycles
+    std::uint8_t        halfCycles;     ///< tip conversions in this period
+    std::uint8_t        heatedCycles;   ///< of those, with the heater on
+    HeatCurrent         current;        ///< the one tip's or arm A's
+    std::optional<ArmB> armB;           ///< only while tweezers are selected
+};
+
+/// What the station knows about the tools plugged in: on every change, and once a second.
+struct Tools {
+    std::uint8_t                 selected;   ///< the tunable channel: 1..3, or tweezers
+    std::array<Socket, channels> sockets;    ///< J11, J10, J9 (tweezers selected: arm A)
+    std::array<DeciDegC, channels>
+           readings;   ///< what an occupied one read last; the selected one: 0 (Telemetry)
+    Socket armB;       ///< tweezers selected: arm B
+    Cartridge::Type
+      type;   ///< in the selected one: named by its current at the first heat, c120 by its readings
+    bool        supply48;   ///< the windings are at 48 V, else 24 V
+    MilliAmps16 namedBy;    ///< the peak current that named it, 0: not named
 };
 
 /// Status bits.
 enum Flag : std::uint8_t {
-    heaterOn      = 1U << 0,
-    tipInSleep    = 1U << 1,   ///< tip 1 in its holder
-    tipRemoved    = 1U << 2,   ///< tip 1 out of the handle
-    latched       = 1U << 3,   ///< the 1 h safety latch: off until a power cycle
-    presetDirty   = 1U << 4,   ///< the knob shows a value not committed yet (display blinks)
+    heaterOn    = 1U << 0,
+    tipInSleep  = 1U << 1,   ///< tip 1 in its holder
+    tipRemoved  = 1U << 2,   ///< tip 1 out of the handle
+    latched     = 1U << 3,   ///< the 1 h safety latch: off until a power cycle
+    presetDirty = 1U
+      << 4,   ///< the knob shows a value not pressed yet (the digits blink; forgotten after 5 s)
     tipNotHeating = 1U
       << 5,   ///< the tip guard latched (Status::tipFault says why): heater off until a power cycle
     transformerHot = 1U
       << 6,   ///< the transformer is over its limit: heater held off until it cooled
     tipHeld = 1U
-      << 7,   ///< the tip guard holds the heater (Er4, Er7, Er10; Status::tipFault): clears by itself
+      << 7,   ///< the tip guard holds the heater (Er4, Er7, Er10, Er11; Status::tipFault): clears by itself
 };
 
 struct Status {
     State        state;
     AdcState     adc;
-    std::uint8_t flags;   ///< Flag bits
-    std::uint8_t ledR;    ///< the status LED (KTD2026) as last set
-    std::uint8_t ledG;
-    std::uint8_t ledB;
+    std::uint8_t flags;     ///< Flag bits
+    Front::Shown front;     ///< the LED and the digits as they are now
+    Front::Sound sound;     ///< the tune played last
     DegC         preset;    ///< the knob's value
     Uptime       uptime;    ///< since boot: smaller than the last one = the station was reset
     Seconds32    latchIn;   ///< until the 1 h latch, 0 once latched
@@ -218,7 +250,7 @@ struct Ack {
     Code          code;
 };
 
-using Report = std::variant<Telemetry, Status, Diagnostics, Tunables, Ack, TipCalibration>;
+using Report = std::variant<Telemetry, Status, Diagnostics, Tunables, Ack, TipCalibration, Tools>;
 
 // framing
 

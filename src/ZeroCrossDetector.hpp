@@ -21,6 +21,7 @@ struct ZeroCrossDectecor {
     /// (Temp schedules its half-cycle timer with it).
     static inline std::atomic<typename Clock::duration> nextHalf{std::chrono::milliseconds{10}};
 
+    /// The half-wave since the last crossing: the pin's level after it, the same one in every run.
     static inline bool                       edge{false};
     static inline typename Clock::duration   avgE1{std::chrono::milliseconds{10}};
     static inline typename Clock::duration   avgE2{std::chrono::milliseconds{10}};
@@ -47,7 +48,9 @@ struct ZeroCrossDectecor {
         auto const age = edgeAge != nullptr ? edgeAge() : typename Clock::duration{};
         now -= age;
         lastEdgeAge = age;
-        edge        = !edge;
+        // the level, not a toggle: a toggle's half-wave depended on the moment of the boot, and tweezers heat each arm
+        // in its own (2026-12-29)
+        edge = apply(read(ZCpin{}));
         if(edge) {
             if(currentAverages != averages) { ++currentAverages; }
         }

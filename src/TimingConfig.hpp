@@ -25,99 +25,83 @@ namespace si = mp_units::si;
 /// Celsius (an offset unit: built with delta<>, a difference from the ice point).
 constexpr auto celsius(int v) { return mp_units::delta<si::degree_Celsius>(v); }
 
+/// Er10's limit (jumpConversions below) for one tip, and the look for a second tool. Tweezers: 250 °C - behind the diodes of their
+/// COM wires each arm's reading differs by the mains half-wave, 25 °C (arm A) to ~100 °C and more (arm B) measured 2026-12-29 with
+/// both cold; the mean of two readings, one of each half-wave, is the temperature. An open input alternates by ~645 °C.
+constexpr auto jumpMax{celsius(100)};
+
 // The tip guard (src/TipGuard.hpp): any of these latches the heater off until a power cycle. Where the numbers come
 // from - checked: JBC's T245 station range 90..450 °C at 130 W (jbctools.com CD-2BQE page; TME, Bürklin listings);
 // the D21 ADC (DS40001882L). NOT checked: "350 °C in 2 s" (a retailer's listing of the CD-2BQE; JBC's own pages give
 // no seconds), i.e. ~165 °C/s from cold at full power - no heat-up of this station or its cartridges is measured.
 //
-/// Er2 and Er5 judge rise against heat, not time (dominic, 2026-11-07: "judge rise, not time" - a big joint that slowly
-/// warms must pass; a dead or stuck sensor, a reading that falls, a low-gain front end must still trip in bounded time).
-/// The heat: each heated half-cycle's peak current times its length (the charge Er6 counts), counted at least at
-/// nominalPeak - a current sensor that reads low cannot stretch the bounds -, less heatAllowance for every half-cycle,
-/// so regulating at idle (8-17 % duty simulated, also a PD's droop below the setpoint) owes nothing. The rise: the
-/// reading through an exponential mean of 1/2^riseAverageShift a conversion (~0.3 s at 50 Hz), so noise and the
-/// heat pulses' ripple are no rise. Both start over when the mean reaches the setpoint (within reachedWithin): the
-/// station got what it asked for.
+/// Er1 (below), Er2, Er5 and Er6 judge rise against heat, not time (dominic, 2026-11-07: "judge rise, not time"), and none of them
+/// latches on it alone: heat that raised nothing only makes the reading suspect, the SENSOR TEST decides (dominic,
+/// 2026-12-29). The heater pauses; a tip whose heat went into a joint cools at once and its reading falls - in open air
+/// the heat stays in the tip, and a stuck, dead or creeping reading does not move. No fall: latched. The heater's own
+/// current cannot tell the two apart: a real C245 draws 12.24 A cold and 11.99 A at 330 °C (-2 %, measured
+/// 2026-12-29); the rules built on a PTC heater's falling current (2026-11-07) would have latched every normal
+/// heat-up to 350 °C.
 ///
-/// Er2: noRiseCharge of heat, and the mean has not risen riseMin above its lowest since it last rose (or reached the
-/// setpoint) - a stuck or dead sensor that reads hot, a reading that falls. Er5: unreachedCharge of heat without
-/// reaching the setpoint - a reading that creeps up riseMin at a time and never gets there (too little gain).
+/// The heat: each heated half-cycle's peak current times its length, counted at least at nominalPeak - a current
+/// sensor that reads low cannot stretch the bounds -, less heatAllowance for every half-cycle, so holding a temperature
+/// at idle owes nothing. The rise: the reading through an exponential mean of 1/2^riseAverageShift a conversion that
+/// counts (14 a second, HeatFrame.hpp: ~0.6 s). Both start over when the mean reaches
+/// the setpoint (within reachedWithin).
 ///
-/// How long a lying sensor heats at full power in open air (dominic: there a tip glows and burns up in ~20 s), from
-/// the break, on the plant fitted to that figure (tests/heater_control_test.cpp, control.md), against before:
-/// - before (2026-11-01..07): Er2 +20 °C within 15 s, Er5 30 s of full power; the first heat-based Er2/Er5 (an hour of
-///   2026-11-07) 25 s / 76 s - too long;
-/// - now, the heater's PTC seen (alpha 0.002..0.006/K): stuck or creeping 2.6-4.3 s (Er2, the current: the copper at
-///   490-540 °C), falling 7.8-9.0 s (the short budget once the current shows the heater heating up: 610-635 °C), half
-///   the gain 4.7-7.4 s (560-630 °C);
-/// - the PTC not seen (alpha 0, a pulled tip, a boot without a heat-up): 7.4-9.0 s, every failure (the short budget,
-///   the copper at 620-630 °C);
-/// - not caught: half the gain with alpha <= ~0.0015/K (its current moves less than the mains band allows - the copper
-///   regulated at ~680 °C), and as before half the gain from boot (it looks like a heavier cartridge);
-/// - unchanged: a cold reading Er1 1 s, a frozen conversion Er3 0.5-1 s, a third of the gain from cold Er6 ~1 s, over
-///   range Er4 50 ms.
-/// The long budgets (noRiseCharge 34 s, unreachedCharge 102 s of full power over the allowance) only with the PTC
-/// seen and the current showing the heat leaving: a heavy joint passes (the 40 s 60 J/K plane), and a joint that draws
-/// more than the heater gives (the fitted heater is ~60 W hot: a 0.2 W/K plane on the 2.4 J/K cartridge) drags a
-/// healthy tip down like a sinking sensor and trips. With ki 0 (a PD over the remote) a long heavy load droops
-/// without rising and can latch Er2.
-constexpr auto nominalPeak{
-  7.8 * si::ampere};   // CD-2BQE 130 W at 23.5 V, x sqrt 2 (unchecked for this station)
-constexpr auto heatAllowance{
-  3.1
-  * si::
-    ampere};   // 40 % of nominalPeak: above every simulated idle duty (8-30 %, 450 °C on the fitted plant)
-constexpr std::uint32_t riseAverageShift{5};
-constexpr auto riseMin{celsius(3)};   // 16 sigma of the mean's noise for 2 °C RMS a conversion
-constexpr auto noRiseCharge{160.0 * si::ampere * si::second};
+/// Er2: noRiseCharge of heat (~2 s of full power) and the mean has not risen riseMin above its lowest. Er5:
+/// unreachedCharge (~9 s) without reaching the setpoint - a reading that rises and never gets there (too little gain).
+/// The sensor test: passed once the reading stands sensorTestFall below its highest since the pause began, failed after
+/// sensorTestLimit. The first failed one only asks once more, after a little more heat (noRiseAgainCharge ~1 s for Er1 and
+/// Er2, unreachedAgainCharge ~4 s for Er5): a tip lifted off a plane just then neither falls nor has it risen yet - now
+/// it rises at once, a dead reading does not. The second one latches; Er6 latches at its first.
+/// On the tip fitted to the recorded C245 (plans/jbc_measurement_control/fit_tip.py) the reading runs
+/// on for ~0.2 s after full power ends and has fallen 10 °C after 0.35 s in a joint, after 0.5 s with a tip 2.6 x as
+/// heavy, after 0.6 s from 30 % duty; in open air it does not fall. A sensor sinking slower than 14 °C/s fails.
+/// Not caught: half the gain of a healthy front end from cold or in use - the reading reaches the setpoint with the
+/// tip at twice the temperature, and no check here can tell that from a heavier cartridge.
+///
+/// These numbers depend on the cartridge (Cartridge.hpp): one set each.
+struct HeatRules {
+    mp_units::quantity<si::ampere>              nominalPeak;
+    mp_units::quantity<si::ampere>              heatAllowance;
+    mp_units::quantity<si::ampere * si::second> noRiseCharge;
+    mp_units::quantity<si::ampere * si::second> noRiseAgainCharge;
+    mp_units::quantity<si::ampere * si::second> unreachedCharge;
+    mp_units::quantity<si::ampere * si::second> unreachedAgainCharge;
+    /// After a sensor test passed on a cold reading: this much heat before Er1, Er2 and Er6 ask again. Tweezers on a big cold ground
+    /// plane were asked every 1.5 s and paused for 1 s each time (measured 2026-12-29: 20 of 36 W).
+    mp_units::quantity<si::ampere * si::second>                        provenCharge;
+    mp_units::quantity<si::degree_Celsius, int>                        sensorTestFall;
+    std::chrono::milliseconds                                          sensorTestLimit;
+    std::chrono::milliseconds                                          fastRiseWindow;   // Er1
+    mp_units::quantity<si::degree_Celsius, int>                        fastMinRise;
+    mp_units::quantity<si::ampere * si::second>                        riseChargeWindow;   // Er6
+    mp_units::quantity<si::degree_Celsius / (si::ampere * si::second)> minRisePerCharge;
+    std::chrono::milliseconds
+      heatGap;   // Er6: from one heated half-cycle to the next, a longer one ends its window
+    std::chrono::milliseconds                   stuckWindow;   // Er3
+    mp_units::quantity<si::degree_Celsius, int> jumpMax;       // Er10
+    mp_units::quantity<si::degree_Celsius, int> overRange;     // Er4
+    mp_units::quantity<si::degree_Celsius, int> overRangeResume;
+};
+
+constexpr std::uint32_t riseAverageShift{3};
+constexpr auto          riseMin{
+  celsius(3)};   // the mean's noise is ~0.3 °C (1.0 °C RMS a conversion, measured)
 constexpr auto reachedWithin{celsius(2)};
-constexpr auto unreachedCharge{480.0 * si::ampere * si::second};
-///
-/// The heater's own temperature in its current (dominic, 2026-11-07: "consider also the current flow into the error -
-/// at 100 % heat an in open air tip starts to glow and burn up in around 20 s"): the heater is PTC, so in open air at
-/// full power it heats, its resistance rises and the peak current falls; into a joint the heat leaves, the heater stays
-/// cool and the current stays. A sensor that lies (stuck, falling, creeping, too little gain) at full power in open
-/// air must be cut well before the ~20 s to glowing: <= 10 s.
-/// - Er2 (also) runaway: in a full-power stretch from a hot reading (>= fastCheckBelow; a cold start re-anchors there -
-///   below, Er1 and Er6 judge), the peak current against its mean over the stretch's first runawayRefHalfCycles: it
-///   may fall as far as the reading's rise explains (at runawayAllowAlpha, more PTC than any cartridge is assumed to
-///   have) and runawayKeep further (the mains may drift 10 % within a stretch). Below: the heater runs away from the
-///   reading - Er2. Relative, so the mains voltage and the cartridge's resistance cancel; the reading enters only as a
-///   rise, never as an absolute temperature.
-/// - The PTC confirmed: a stretch whose reading rose ptcConfirmRise while the current fell ptcConfirmFall (from cold
-///   to 160 °C: alpha >= ~0.0012/K; 210 -> 350 °C: >= ~0.0017/K). Until then (after a boot, a pulled tip, Er7/Er10)
-///   the current is not trusted and Er2 / Er5 take unconfirmedCharge: ~9.5 s at nominalPeak - a joint that needs more
-///   heat before its reading rises trips; requirement "<= 10 s" wins over a heavy joint without a seen PTC.
-/// The PTC coefficient of a C245 heater is unchecked (no JBC data): the simulation (control.md "Er2 by the current")
-/// fits the cold power per alpha to dominic's 20 s glow figure and holds for 0.001..0.006/K; at 0 the current says
-/// nothing and only the unconfirmed budget bounds a broken sensor.
-constexpr std::uint32_t runawaySettleHalfCycles{
-  40};   // ~0.4 s: the heater's lead at full power settles first
-constexpr std::uint32_t runawayRefHalfCycles{8};
-constexpr auto          runawayAllowAlpha{0.006};   // 1/K
-constexpr std::uint32_t runawayKeepPercent{75};
-/// The long Er2 / Er5 budgets only while the current shows the heat leaving: once it has fallen to this share of what
-/// the reading explains, the heater is heating up - the short budget, PTC seen or not (a falling reading with a weak
-/// PTC: 13 s to the runaway alone at alpha 0.001/K, the copper at ~710 °C).
-constexpr std::uint32_t heatingUpPercent{85};   // below the mains' 10 % band
-constexpr auto          ptcConfirmRise{celsius(140)};
-constexpr std::uint32_t ptcConfirmFallPercent{15};
-constexpr auto          unconfirmedCharge{35.0 * si::ampere * si::second};
-/// From a cold reading (below fastCheckBelow) at full power the rule is fastMinRise within fastRiseWindow: 15 °C/s
-/// is 1/11 of the unchecked ~165 °C/s, so a cartridge ten times slower still passes, and a dead sensor costs at most
-/// one second of full power (the tip gains <= ~165 °C: no burn, the 130 W is the station's rated output).
-constexpr auto fastRiseWindow{std::chrono::seconds{1}};
-constexpr auto fastMinRise{celsius(15)};
+/// From a cold reading (below fastCheckBelow) at full power the rule is fastMinRise within fastRiseWindow. The recorded C245
+/// leaves the amplifier's floor (~15 °C over the cold junction) after ~0.5 s and reads ~110 °C after 1 s; a dead sensor
+/// costs 1.5 s of full power, the tip at ~190 °C.
 /// Below the melting point of the usual solders (SnPb 183 °C, SAC ~217 °C): a tip this cold is not held back by a
 /// joint, its stall at full power is the sensor's. Judgement, not measured.
 constexpr auto fastCheckBelow{celsius(150)};
-/// The heater on for at least stuckMinHeatedNum/stuckMinHeatedDen of the conversions in a stuckWindow, and the raw
+/// The heater on for at least stuckMinHeatedNum/stuckMinHeatedDen of the conversions in a HeatRules::stuckWindow, and the raw
 /// result (16 samples summed, DS40001882L Table 33-2) spans no more than stuckMaxSpanRaw: a frozen ADC or a front
 /// end at a rail. A live chain cannot be that quiet: the ADC alone has 1.0 mV RMS noise (Table 37-28, typ., no min
 /// given) and an LSB of at most VREF/4096 = 0.73 mV (VREF <= VDDANA - 0.6 V = 3.0 V, Table 37-24) - >= 1.4 LSB per
 /// sample, ~5.5 LSB RMS in the sum, a span of ~20 over the >= 25 conversions of a window. A cold healthy tip that
 /// clips at 0 (the offset error, up to -5 mV) leaves 0 within the window once a quarter of it heats.
-constexpr auto          stuckWindow{std::chrono::milliseconds{500}};
 constexpr std::uint32_t stuckMaxSpanRaw{2};
 constexpr std::uint32_t stuckMinHeatedNum{1};
 constexpr std::uint32_t stuckMinHeatedDen{4};
@@ -148,9 +132,15 @@ constexpr auto overRangeRecoverHold{std::chrono::seconds{3}};
 /// reading jumps at most twice per burst, never 5 times in a row; one disturbed conversion jumps twice (there and
 /// back). Held, not latched (dominic, 2026-11-01: a pulled tip must not latch): clears after jumpRecoverHold without a
 /// jump. Not while the remove signal says the tip is out of the handle (as Er4).
-constexpr auto          jumpMax{celsius(100)};
 constexpr std::uint32_t jumpConversions{5};
 constexpr auto          jumpRecoverHold{std::chrono::seconds{3}};
+
+/// Er11 second tool: a cartridge in another connector (SecondTool.hpp: they share shell and COM, it would be heated too).
+/// Looked for before a cartridge's first heat and every secondToolLookFrames frames of 70 ms (2.2 s; 3 % of the full power);
+/// two looks in a row that see one hold the heater, it clears once every look for secondToolRecoverHold saw none.
+constexpr std::uint32_t secondToolLookFrames{32};
+constexpr std::uint32_t secondToolLooks{2};
+constexpr auto          secondToolRecoverHold{std::chrono::seconds{3}};
 
 // The heater current (Temp::lastCurrentVal; kvasir_work's jbc_solder_station_hw schematic: U18 ACS725xLCTR-20AB in the
 // TIP_COM path, supplied from +3.3VA, VIOUT to PB09/AIN3; VREFB = PA04 = +2V5 from U19 LM4040-2.5). The 3.3 V part is
@@ -179,21 +169,86 @@ constexpr std::uint32_t currentZeroFollowDiv{16};
 constexpr auto          noCurrent{0.5 * si::ampere};
 constexpr std::uint32_t noCurrentHalfCycles{5};
 constexpr auto          noCurrentProbePeriod{std::chrono::seconds{1}};
-/// Er6, from a cold reading (below fastCheckBelow): over riseChargeWindow of peak current x time the reading must
-/// rise at least minRisePerCharge per A s. The rise per A s at the peak is V_rms / (sqrt 2 x C) - the heater's
-/// resistance cancels; C is the tip's heat capacity. Nominal, from the unchecked 165 °C/s at JBC's 130 W / 23.5 V
-/// (CD-2BQE): C = 0.79 J/K, 21 °C per A s. The minimum is 0.4 of that: a front end with 1/3 of the gain trips, a
-/// cartridge up to ~2.3 x heavier passes - a heavier one gives the same signature as a lower gain and trips too (no
-/// check on reading and current can tell them apart). A 48 V transformer doubles the rise per A s: the check gets
-/// less sensitive there, it does not trip falsely. The window, 7.8 A s, is ~1 s at the nominal 7.8 A peak.
-constexpr auto riseChargeWindow{7.8 * si::ampere * si::second};
+/// Er6, from a cold reading: over riseChargeWindow of peak current x time (~1.9 s of a C245's full power) the reading must
+/// rise at least minRisePerCharge per A s, else the sensor test. The recorded C245 rises 8 .. 10 °C per A s, less over this
+/// window (the first ~0.5 s show nothing). The minimum lets a tip twice as heavy pass and suspects a front end with a
+/// third of the gain; a tip three times as heavy gives the same signature and in open air trips too (no check on reading
+/// and current can tell them apart). At 48 V the rise per A s doubles: the check gets less sensitive, never falsely trips.
 /// Er6 judges a window only when it starts below riseChargeBelow: the losses must be small against the heating, or a
 /// tip in a joint looks like too little rise (the test model: a tip 50 °C over the cold junction loses ~10 °C/s in air
 /// against 165 °C/s of heating; windows started at 130 °C in a joint fell to ~7.5 °C per A s and tripped). One window
 /// from cold, ~0 -> 150 °C for a healthy tip. Judgement on a model, not measured.
 constexpr auto riseChargeBelow{celsius(50)};
-constexpr auto minRisePerCharge{mp_units::delta<si::degree_Celsius>(8.4)
-                                / (si::ampere * si::second)};
+/// A C245, and every cartridge not named yet, at 24 V: 12.0 .. 12.2 A (2026-12-29); the allowance is ~25 % duty, above what
+/// holding a temperature in air takes.
+constexpr HeatRules c245Rules{.nominalPeak          = 12.0 * si::ampere,
+                              .heatAllowance        = 3.1 * si::ampere,
+                              .noRiseCharge         = 15.0 * si::ampere * si::second,
+                              .noRiseAgainCharge    = 6.0 * si::ampere * si::second,
+                              .unreachedCharge      = 65.0 * si::ampere * si::second,
+                              .unreachedAgainCharge = 30.0 * si::ampere * si::second,
+                              .provenCharge         = 0.0 * si::ampere * si::second,
+                              .sensorTestFall       = celsius(10),
+                              .sensorTestLimit      = std::chrono::milliseconds{800},
+                              .fastRiseWindow       = std::chrono::milliseconds{1500},
+                              .fastMinRise          = celsius(15),
+                              .riseChargeWindow     = 20.0 * si::ampere * si::second,
+                              .minRisePerCharge     = mp_units::delta<si::degree_Celsius>(3.1)
+                                                    / (si::ampere * si::second),
+                              .heatGap              = std::chrono::milliseconds{50},
+                              .stuckWindow          = std::chrono::milliseconds{500},
+                              .jumpMax              = jumpMax,
+                              .overRange            = overRange,
+                              .overRangeResume      = overRangeResume};
+/// A C470 at 48 V, ~11 A at the peak and at most 65 % of the half-cycles: ~15 °C/s, from the 24 V pulses of 2026-12-29 (6 °C
+/// per 1.1 s) and the model in tests/heater_control_test.cpp. No 48 V heat-up is recorded yet: first values. A dead sensor
+/// is latched after ~11 s, from cold with the tip below 140 °C (model); the slow tip needs the longer sensor test.
+constexpr HeatRules c470Rules{.nominalPeak          = 10.0 * si::ampere,
+                              .heatAllowance        = 2.0 * si::ampere,
+                              .noRiseCharge         = 25.0 * si::ampere * si::second,
+                              .noRiseAgainCharge    = 15.0 * si::ampere * si::second,
+                              .unreachedCharge      = 250.0 * si::ampere * si::second,
+                              .unreachedAgainCharge = 100.0 * si::ampere * si::second,
+                              .provenCharge         = 0.0 * si::ampere * si::second,
+                              .sensorTestFall       = celsius(6),
+                              .sensorTestLimit      = std::chrono::milliseconds{2000},
+                              .fastRiseWindow       = std::chrono::milliseconds{5000},
+                              .fastMinRise          = celsius(15),
+                              .riseChargeWindow     = 50.0 * si::ampere * si::second,
+                              .minRisePerCharge     = mp_units::delta<si::degree_Celsius>(0.4)
+                                                    / (si::ampere * si::second),
+                              .heatGap              = std::chrono::milliseconds{50},
+                              .stuckWindow          = std::chrono::milliseconds{500},
+                              .jumpMax              = jumpMax,
+                              .overRange            = overRange,
+                              .overRangeResume      = overRangeResume};
+/// Its temperatures are as read, about half the real ones (Tweezers::Scale). One C120 of tweezers (Tweezers.hpp): at most 2.5 of 11 half-cycles heated, one reading in 110 ms. Resistance and the
+/// 13 A at which the ADC clips one polarity are measured, the times and rises come from the tip fitted to a recorded run to
+/// 200 and 300 °C (2026-12-29, tests/tweezers_test.cpp). Its thermocouple is next to the heater: a healthy reading falls by
+/// 10 °C within a second of the pause, one at a third of the gain does not - with the 2 s and 4 °C before, set on a guessed
+/// tip, every hot tip passed, and that sensor heated its tip to 900 °C for ever. Now Er5 after ~17 s, the tip at ~800 °C; a
+/// shorter Er5 trips on healthy tips in big joints. No rule on rise and heat tells a weak
+/// sensor from a heavier tip or a joint: a burst of heat does, PulseResponse.hpp.
+constexpr HeatRules c120Rules{.nominalPeak          = 13.0 * si::ampere,
+                              .heatAllowance        = 0.9 * si::ampere,
+                              .noRiseCharge         = 5.0 * si::ampere * si::second,
+                              .noRiseAgainCharge    = 2.0 * si::ampere * si::second,
+                              .unreachedCharge      = 20.0 * si::ampere * si::second,
+                              .unreachedAgainCharge = 9.0 * si::ampere * si::second,
+                              .provenCharge         = 10.0 * si::ampere * si::second,
+                              .sensorTestFall       = celsius(10),
+                              .sensorTestLimit      = std::chrono::milliseconds{1000},
+                              .fastRiseWindow       = std::chrono::milliseconds{1500},
+                              .fastMinRise          = celsius(15),
+                              .riseChargeWindow     = 5.0 * si::ampere * si::second,
+                              .minRisePerCharge     = mp_units::delta<si::degree_Celsius>(7.5)
+                                                    / (si::ampere * si::second),
+                              .heatGap              = std::chrono::milliseconds{110},
+                              .stuckWindow          = std::chrono::milliseconds{1000},
+                              .jumpMax              = celsius(250),
+                              // as read: really 600 and 550 °C (Tweezers::Scale)
+                              .overRange       = celsius(299),
+                              .overRangeResume = celsius(274)};
 /// Er9: current above noCurrent at the peak of currentWhileOffHalfCycles unheated half-cycles in a row, or of one mains
 /// polarity's in a row; a heated half-cycle ends every run. 3 (30 ms at 50 Hz when both polarities conduct, 50 ms when
 /// one MOSFET of the switch's pair is shorted and the other's body diode carries one polarity - plans/jbc_stuck_switch): the

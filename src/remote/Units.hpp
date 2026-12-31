@@ -43,6 +43,19 @@ using Kd                      = mp_units::quantity<milliOf<secondPerDegC>, std::
 inline constexpr auto hundredths = mp_units::mag_ratio<1, 100> * mp_units::one;
 using HalfCycles100              = mp_units::quantity<hundredths, std::uint16_t>;
 
+/// A connector of the station (remote/Outputs.hpp channels): a number without a unit. 16 bits: no padding in the
+/// stored tunables.
+using Channel = mp_units::quantity<mp_units::one, std::uint16_t>;
+
+constexpr std::uint8_t channelNumber(Channel c) {
+    return static_cast<std::uint8_t>(c.numerical_value_in(mp_units::one));
+}
+
+/// The buzzer's loudness: 0 silent, 1 soft, 2 loud. 16 bits as the channel.
+using Loudness                    = mp_units::quantity<mp_units::one, std::uint16_t>;
+inline constexpr Loudness silent  = Loudness{std::uint16_t{0}, mp_units::one};
+inline constexpr Loudness loudest = Loudness{std::uint16_t{2}, mp_units::one};
+
 constexpr DegC degC(std::uint16_t c) { return DegC{c, si::degree_Celsius}; }
 
 }   // namespace Protocol

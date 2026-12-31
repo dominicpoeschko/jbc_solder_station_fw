@@ -1,7 +1,7 @@
 // jbc_fake: a stand-in for the station on a unix socket, for running jbc_tui without hardware. It
 // is the firmware's command handler (remote/Handler.hpp) and report schedule behind a socket that
 // behaves like uc_log_printer's duplex.0.sock; the station around it is a simulation: a tip that
-// heats with the heated half-cycles of a 50 Hz mains and cools to 25 °C, a PD loop like Temp's
+// heats with the heated half-cycles of a 50 Hz mains and cools to 25 °C, a PID loop like Temp's
 // (updated every ten half-cycles, its heat spread over them as the firmware's delivery: a Status for every change of
 // the heater flag, as often as the station sends them), the Sleep/Solder states and the latch. The tip is measured as
 // the firmware does: its count (the uncalibrated scale, 0.01115 °C a count) through the calibration in use
@@ -11,6 +11,11 @@
 // as the firmware's: 3 unheated half-cycles with current in a row, overall or of one polarity.
 //
 //   jbc_fake <socket> [latch=SECONDS (3600)] [fast=FACTOR (1)] [stuck=FET[,FET]] [leak=FET] [status=HZ]
+//            [tool=CONNECTOR[:C470|:tweezers]]
+//
+// tool=2: the tool sits in J10 (1 = J11, 3 = J9) whatever is selected - selecting another one reads open (Er10); without it
+// a C245 is in the selected one. tool=2:C470: a C470, named by its current and put on 48 V as the firmware does;
+// tool=3:tweezers. The selection follows the tool after 2 s, J9 is asked for 0.5 s what is in it (firmware: Remote::followTool).
 //
 // status=100: a Status every half-cycle - the station's worst case (its heater flag flips with each half-cycle when the
 // delivery interleaves heat at about half duty), for measuring a host against it; without it, on every change and at
@@ -27,6 +32,7 @@
 // it, a solder temperature change too). One client at a time, as the printer. `fast` runs the
 // simulation that many times faster than the wall clock.
 #include "Frames.hpp"
+#include "Signals.hpp"
 #include "remote/Handler.hpp"
 
 #include <algorithm>
@@ -66,6 +72,7 @@ struct Station {
     double          pidOut{};
     double          lastTip{25.0};
     double          derivative{};
+    double          integral{};
     double delivered{};   // the spread delivery's account: a half-cycle heats once it reaches 1
     int    burstLeft{};
     bool   heaterOn{};
@@ -123,6 +130,136 @@ struct Station {
         return TipReading::count(TipReading::temperature(raw(), calibration)) / 100.0;
     }
 
+    // where the tool is: nothing said - in whichever connector is selected
+    std::optional<std::uint8_t> toolAt;
+    Cartridge::Type             toolType{Cartridge::Type::c245};
+    Cartridge::Selector         cartridge{};
+
+    /// Nothing in the selected connector: Er10 holds, its input reads open.
+    [[nodiscard]] bool empty() const {
+        return toolAt && *toolAt != Protocol::connector(Protocol::channelNumber(values.channel));
+    }
+
+    /// The peak current of a heated half-cycle (measured 2026-12-29: a C470 5.9 A at 24 V).
+    [[nodiscard]] double peakAmps() const {
+        if(tweezers()) { return 13.4; }
+        if(toolType != Cartridge::Type::c470) { return heatAmps; }
+        return cartridge.on48() ? 11.3 : 5.9;
+    }
+
+    double tipB{25.0};   // tweezers' arm B (channel 4): a little less heat than arm A
+
+    [[nodiscard]] bool tweezers() const {
+        return Protocol::channelNumber(values.channel) == Protocol::tweezers
+            && toolType == Cartridge::Type::c120;
+    }
+
+    // J9 is asked what is in it before it heats, and the connector follows the tool, as remote/Remote.hpp does
+    std::uint32_t selectedAt{};
+    bool          known{false};
+    bool          selectionChanged{false};
+    Signals       signals{};
+    Front::Shown  shown{};
+    Front::Sound  sound{Front::Sound::none};
+
+    [[nodiscard]] bool asking() const {
+        return Protocol::channelNumber(values.channel) == Protocol::tweezers && !known;
+    }
+
+    void select(std::uint8_t channel) {
+        values.channel   = Protocol::Channel{channel, mp_units::one};
+        cartridge        = Cartridge::Selector{};
+        selectedAt       = halfCycles;
+        known            = false;
+        selectionChanged = true;
+    }
+
+    /// A SetTunable changed the channel from `before`.
+    void selected(std::uint8_t before) {
+        auto const wanted = Protocol::channelNumber(values.channel);
+        if(Protocol::connector(wanted) == Protocol::connector(before)) {
+            values.channel = Protocol::Channel{before, mp_units::one};
+        } else {
+            select(Protocol::connector(wanted) == 3 ? Protocol::tweezers : wanted);
+        }
+    }
+
+    void follow() {
+        if(latched() || forcing()) { return; }
+        if(empty()) {
+            if(halfCycles - selectedAt >= 200) {
+                select(*toolAt == 3 ? Protocol::tweezers : *toolAt);
+            }
+        } else if(asking() && halfCycles - selectedAt >= 50) {
+            if(toolType == Cartridge::Type::c120) {
+                known = true;
+            } else {
+                select(3);
+            }
+        }
+    }
+
+    /// The front, every 50 ms as FrontPanel.hpp.
+    void front() {
+        auto const   t = tools();
+        Signals::Now n{};
+        n.at       = Signals::Ms{halfCycles * 10};
+        n.state    = state;
+        n.reading  = !latched();
+        n.tip      = TipReading::centi(static_cast<std::int32_t>(
+          std::lround((tweezers() ? std::min(tip, tipB) : measured()) * 100.0)));
+        n.setpoint = TipReading::centi(static_cast<std::int32_t>(std::lround(setpoint * 100.0)));
+        n.knob     = static_cast<std::uint16_t>(degrees(values.solder));
+        n.solder   = n.knob;
+        n.fault    = static_cast<TipFault>(tipFault);
+        n.selected = t.selected;
+        n.socket   = t.sockets[Protocol::connector(t.selected) - 1U];
+        n.armB     = t.armB;
+        n.type     = t.type;
+        if(state == Protocol::State::solder || state == Protocol::State::sleep) {
+            n.standbyIn = Signals::Ms{
+              (std::int64_t{lastHandlingAt} + halfCyclesIn(values.standby) - halfCycles) * 10};
+        }
+        n.endIn        = Signals::Ms{(std::int64_t{latchAt} - halfCycles) * 10};
+        auto const out = signals.update(n);
+        shown          = out.shown;
+        if(out.sound != Front::Sound::none) { sound = out.sound; }
+    }
+
+    std::array<double, 2> heatSum{};   // the heated half-cycles' currents of the Telemetry window
+    std::array<std::uint8_t, 2> heatCount{};
+
+    [[nodiscard]] Protocol::HeatCurrent heatCurrent(std::size_t arm) const {
+        if(heatCount[arm] == 0) { return {}; }
+        auto const mean = heatSum[arm] / heatCount[arm];
+        return {.peak       = milliAmps(mean),
+                .halfCycles = heatCount[arm],
+                .clipped    = mean > 13.1 && arm == 0};
+    }
+
+    [[nodiscard]] Protocol::Tools tools() const {
+        auto const      sel = Protocol::channelNumber(values.channel);
+        Protocol::Tools t{};
+        t.selected = sel;
+        t.sockets.fill(Protocol::Socket::empty);
+        auto const at      = toolAt.value_or(Protocol::connector(sel));
+        t.sockets[at - 1U] = Protocol::Socket::tool;
+        if(empty()) { t.readings[at - 1U] = deci(27.0); }
+        if(sel == Protocol::tweezers) {
+            t.armB = empty() ? Protocol::Socket::empty : Protocol::Socket::tool;
+        }
+        t.type     = sel != Protocol::tweezers ? cartridge.type
+                   : known                     ? Cartridge::Type::c120
+                                               : Cartridge::Type::unknown;
+        t.supply48 = cartridge.on48();
+        if(!tweezers() && cartridge.type != Cartridge::Type::unknown) {
+            t.namedBy = milliAmps(static_cast<double>(cartridge.namedBy.numerical_value_in(
+                                    mp_units::si::milli<mp_units::si::ampere>))
+                                  / 1000.0);
+        }
+        return t;
+    }
+
     // the Telemetry window
     double       sum{};
     double       min{};
@@ -132,16 +269,16 @@ struct Station {
 
     [[nodiscard]] bool latched() const { return state == Protocol::State::shutdown; }
 
-    [[nodiscard]] bool guardLatched() const { return tipFault != 0; }
+    [[nodiscard]] bool guardLatched() const { return tipFault == 9; }
 
     [[nodiscard]] bool forcing() const { return forced != 0; }
 
-    /// The pins as the station drives them now (Status.outputs): tip 1 selected, the common switch while the loop
+    /// The pins as the station drives them now (Status.outputs): the channel selected (its cartridge in it), the common switch while the loop
     /// heats, the forced ones as forced; after the guard's latch the safe state - every switch open.
     [[nodiscard]] std::uint16_t outputs() const {
         if(guardLatched()) { return 0; }
         auto const own = static_cast<std::uint16_t>(
-          Protocol::idleOutputs
+          Protocol::idleOutputs(Protocol::channelNumber(values.channel))
           | (heaterOn && !forcing() ? std::uint16_t{Protocol::tipComSw} : std::uint16_t{0}));
         return static_cast<std::uint16_t>((own & ~forced) | forcedValues);
     }
@@ -184,20 +321,20 @@ struct Station {
             return std::ranges::any_of(fets, [&](Fet f) { return shorts(f, positive, common); });
         };
         bool const common = (pins & Protocol::tipComSw) != 0 || any(true);
-        bool const tip1   = (pins & Protocol::tip1Sw) != 0 || any(false);
-        return common && tip1;
+        bool const tip    = (pins & Protocol::tipSwitches) != 0 || any(false);
+        return common && tip;
     }
 
     /// The current sample of this half-cycle, and what the tip guard makes of it (Er9).
     void measureCurrent(bool positive) {
         auto const pins   = outputs();
-        bool const closed = (pins & Protocol::tipComSw) != 0 && (pins & Protocol::tip1Sw) != 0;
+        bool const closed = (pins & Protocol::tipComSw) != 0 && (pins & Protocol::tipSwitches) != 0;
         auto const sign   = positive ? -1.0 : 1.0;
         bool const faulty = halfCycles >= faultFrom;
         auto const p      = positive ? 0U : 1U;
         double     amps   = sign * noiseAmps;
         if(closed || (faulty && loopConducts(stuckFets, positive, pins))) {
-            amps = sign * heatAmps;
+            amps = sign * peakAmps();
         } else if(faulty && loopConducts({leakFet}, positive, pins) && (leakCount[p]++ % 2) == 0) {
             amps = sign * leakAmps;
         }
@@ -315,28 +452,50 @@ struct Station {
                           + (2 * tau - dt) * derivative)
                        / (2 * tau + dt);
             lastTip    = measured();
-            pidOut = std::clamp(si(values.kp, Protocol::perDegC) * error + derivative, 0.0, 10.0);
+            // the integral as the firmware's: only while the output is not at an end
+            double const p = si(values.kp, Protocol::perDegC) * error + derivative;
+            if(p + integral > 0.0 && p + integral < 10.0) {
+                integral += si(values.ki, Protocol::perDegCSecond) * error * dt;
+            }
+            pidOut    = std::clamp(p + integral, 0.0, 10.0);
             burstLeft = 10;
         }
         --burstLeft;
         bool loopHeats = false;
-        if(!latched() && !forcing()) {
+        // the cartridge by its current, 48 V for a C470 (Cartridge.hpp)
+        if(!guardLatched()) { tipFault = empty() ? std::uint8_t{10} : std::uint8_t{0}; }
+        if(empty()) { cartridge.drop(); }
+        cartridge.crossing(heaterOn);
+        if(!latched() && !forcing() && !empty() && !asking() && cartridge.mayHeat()) {
             delivered += std::max(pidOut - 0.2, 0.0) / 10.0;
             loopHeats = delivered >= 1.0;
             if(loopHeats) { delivered -= 1.0; }
         } else {
             delivered = 0;
         }
-        bool const com = (forcedValues & Protocol::tipComSw) != 0;
-        bool const tip1
-          = (forced & Protocol::tip1Sw) == 0 || (forcedValues & Protocol::tip1Sw) != 0;
-        heaterOn = forcing() ? com && (forced & Protocol::tipComSw) != 0 && tip1 : loopHeats;
+        auto const forcedPins = static_cast<std::uint16_t>(
+          (Protocol::tipSwitch(Protocol::channelNumber(values.channel)) & ~forced) | forcedValues);
+        heaterOn            = forcing() ? (forcedPins & Protocol::tipComSw) != 0
+                                            && (forcedPins & Protocol::tipSwitches) != 0
+                                        : loopHeats;
         bool const positive = halfCycles % 2 == 0;
         measureCurrent(positive);
         if(guardLatched()) { heaterOn = false; }
+        if(heaterOn && !forcing()) {
+            auto const p = tweezers() && !positive ? 1U : 0U;
+            heatSum[p] += std::abs(current);
+            ++heatCount[p];
+            if(!tweezers()) {
+                cartridge.peak(
+                  Cartridge::milliAmps(static_cast<std::int32_t>(std::abs(current) * 1000.0)));
+            }
+        }
 
         // the tip: about 4 °C a half-cycle with the full current into 25 °C surroundings, some 30 s to cool
-        tip += 4.0 * std::abs(current) / heatAmps - (tip - 25.0) * 0.003;
+        // tweezers: each arm in its own mains half-wave
+        double const heat = empty() ? 0.0 : 4.0 * std::abs(current) / peakAmps();
+        tip += (tweezers() && !positive ? 0.0 : heat) - (tip - 25.0) * 0.003;
+        tipB += (tweezers() && !positive ? 0.95 * heat : 0.0) - (tipB - 25.0) * 0.003;
 
         auto const reading = measured();
         if(samples == 0) {
@@ -350,6 +509,8 @@ struct Station {
             ++samples;
             if(heaterOn) { ++heated; }
         }
+        follow();
+        if(halfCycles % 5 == 0) { front(); }
     }
 
     /// The holder signal changed (SIGUSR1): a handling event, as the firmware counts one.
@@ -378,10 +539,24 @@ struct Station {
                                          Protocol::hundredths},
           .halfCycles   = samples,
           .heatedCycles = heated,
+          .current      = heatCurrent(0),
+          .armB         = std::nullopt,
         };
-        sum     = 0;
-        samples = 0;
-        heated  = 0;
+        if(tweezers()) {
+            t.armB = Protocol::ArmB{.tip = deci(tipB), .pid = t.pid, .current = heatCurrent(1)};
+        }
+        if(empty()) {   // the mean of two open readings
+            t.tip    = deci(360.2);
+            t.tipMin = t.tip;
+            t.tipMax = t.tip;
+            t.pid    = {};
+            if(t.armB) { t.armB->tip = t.tip; }
+        }
+        heatSum   = {};
+        heatCount = {};
+        sum       = 0;
+        samples   = 0;
+        heated    = 0;
         return t;
     }
 
@@ -407,19 +582,17 @@ struct Station {
         if(heaterOn) { flags |= Protocol::Flag::heaterOn; }
         if(inHolder) { flags |= Protocol::Flag::tipInSleep; }
         if(latched()) { flags |= Protocol::Flag::latched; }
-        if(guardLatched()) { flags |= Protocol::Flag::tipNotHeating; }
-        auto const led = latched()                         ? std::array<std::uint8_t, 3>{10, 0, 0}
-                       : heaterOn                          ? std::array<std::uint8_t, 3>{1, 0, 0}
-                       : state == Protocol::State::sleep   ? std::array<std::uint8_t, 3>{0, 3, 0}
-                       : state == Protocol::State::standby ? std::array<std::uint8_t, 3>{1, 1, 0}
-                                                           : std::array<std::uint8_t, 3>{0, 0, 0};
+        if(guardLatched()) {
+            flags |= Protocol::Flag::tipNotHeating;
+        } else if(tipFault != 0) {
+            flags |= Protocol::Flag::tipHeld;
+        }
         return Protocol::Status{
           .state    = state,
           .adc      = Protocol::AdcState::waitTemp,
           .flags    = flags,
-          .ledR     = led[0],
-          .ledG     = led[1],
-          .ledB     = led[2],
+          .front    = shown,
+          .sound    = sound,
           .preset   = values.solder,
           .uptime   = Protocol::Uptime{halfCycles * 10ULL},
           .latchIn  = Protocol::Seconds32{latched() ? 0U : (latchAt - halfCycles) / 100U},
@@ -460,17 +633,19 @@ int main(int    argc,
         std::fprintf(
           stderr,
           "usage: jbc_fake <socket> [latch=SECONDS] [fast=FACTOR] [stuck=FET[,FET]] [leak=FET] "
-          "[status=HZ]\n");
+          "[status=HZ] [tool=CONNECTOR[:C470|:tweezers]]\n");
         return 2;
     }
     std::string const path{argv[1]};
     std::uint32_t     latchSeconds = 3'600;
     int               fast         = 1;
     using Fet                      = Station::Fet;
-    std::vector<Fet> stuckFets;
-    unsigned         statusHz = 0;
-    Fet              leakFet  = Fet::none;
-    auto const       fetOf    = [](std::string_view name) -> std::optional<Fet> {
+    std::vector<Fet>            stuckFets;
+    unsigned                    statusHz = 0;
+    Fet                         leakFet  = Fet::none;
+    std::optional<std::uint8_t> toolAt;
+    auto                        toolType = Cartridge::Type::c245;
+    auto const                  fetOf    = [](std::string_view name) -> std::optional<Fet> {
         if(name == "Q9") { return Fet::q9; }
         if(name == "Q10") { return Fet::q10; }
         if(name == "Q13") { return Fet::q13; }
@@ -501,6 +676,13 @@ int main(int    argc,
             }
         } else if(arg.starts_with("status=")) {
             statusHz = static_cast<unsigned>(std::atoi(arg.substr(7).data()));
+        } else if(arg.starts_with("tool=") && arg.size() >= 6 && arg[5] >= '1' && arg[5] <= '3'
+                  && (arg.size() == 6 || arg.substr(6) == ":C470" || arg == "tool=3:tweezers"))
+        {
+            toolAt   = static_cast<std::uint8_t>(arg[5] - '0');
+            toolType = arg.size() == 6       ? Cartridge::Type::c245
+                     : arg.ends_with("C470") ? Cartridge::Type::c470
+                                             : Cartridge::Type::c120;
         } else if(arg.starts_with("leak=") && fetOf(arg.substr(5))) {
             leakFet = *fetOf(arg.substr(5));
         } else {
@@ -540,6 +722,8 @@ int main(int    argc,
         s.latchAt     = latchSeconds * 100U;
         s.stuckFets   = stuckFets;
         s.leakFet     = leakFet;
+        s.toolAt      = toolAt;
+        s.toolType    = toolType;
         return s;
     };
     Station                              station = boot();
@@ -550,6 +734,7 @@ int main(int    argc,
     auto                                 nextStep   = Clock::now();
     std::uint32_t                        lastStatus = 0;
     Protocol::Status                     sentStatus{};
+    Protocol::Tools                      sentTools{};
     bool                                 sendTunables    = true;
     bool                                 sendCalibration = true;
 
@@ -600,7 +785,8 @@ int main(int    argc,
 
         // remote/Remote.hpp's serve()
         while(auto const command = reader.next()) {
-            auto const out = Remote::handle(*command, station.values, station.latched());
+            auto const before = Protocol::channelNumber(station.values.channel);
+            auto const out    = Remote::handle(*command, station.values, station.latched());
             if(out.solderChanged) { flash.solder = station.values.solder; }
             if(out.store) {
                 flash        = station.values;
@@ -629,12 +815,22 @@ int main(int    argc,
             }
             sendReport(client, Protocol::Report{out.ack});
             if(out.force) { sendReport(client, Protocol::Report{station.status()}); }
+            if(out.changed) {   // Temp::setChannel: the cartridge there is named again
+                if(Protocol::channelNumber(station.values.channel) != before) {
+                    station.selected(before);
+                }
+            }
             if(out.sendAll || out.changed) { sendTunables = true; }
             if(out.sendAll) { sendCalibration = true; }
             if(out.sendAll) {   // as the firmware: Status, Diagnostics and Tunables
                 sendReport(client, Protocol::Report{station.status()});
                 sendReport(client, Protocol::Report{station.diagnostics()});
+                sendReport(client, Protocol::Report{station.tools()});
             }
+        }
+        if(station.selectionChanged) {
+            station.selectionChanged = false;
+            sendTunables             = true;
         }
         if(sendTunables) {
             sendReport(client,
@@ -662,12 +858,21 @@ int main(int    argc,
             if(station.halfCycles % 10 == 0) {
                 sendReport(client, Protocol::Report{station.telemetry()});
             }
+            auto const t = station.tools();
+            if(t.selected != sentTools.selected || t.sockets != sentTools.sockets
+               || t.type != sentTools.type || t.supply48 != sentTools.supply48
+               || station.halfCycles % 100 == 50)
+            {
+                sendReport(client, Protocol::Report{t});
+                sentTools = t;
+            }
             auto const s = station.status();
             // Remote::Station::sameStatus: state, flags, LED, preset, fault, force - every change of the heater
             // flag too, so up to one a half-cycle while the delivery interleaves the heat
             bool const changed = s.state != sentStatus.state || s.flags != sentStatus.flags
                               || s.preset != sentStatus.preset || s.tipFault != sentStatus.tipFault
-                              || s.forced != sentStatus.forced;
+                              || s.forced != sentStatus.forced || s.front != sentStatus.front
+                              || s.sound != sentStatus.sound;
             bool const flood
               = statusHz != 0 && station.halfCycles - lastStatus >= std::max(1U, 100U / statusHz);
             if(changed || flood || station.halfCycles - lastStatus >= 100) {

@@ -26,7 +26,7 @@ namespace Tui {
 
 /// The tip guard's cause in a byte from the station; nullopt for one this program does not know.
 constexpr std::optional<TipFault> tipFaultOf(std::uint8_t code) {
-    if(code > std::to_underlying(TipFault::jumping)) { return std::nullopt; }
+    if(code > std::to_underlying(TipFault::secondTool)) { return std::nullopt; }
     return static_cast<TipFault>(code);
 }
 
@@ -58,6 +58,8 @@ constexpr std::string_view tipFaultText(std::uint8_t code) {
     case TipFault::jumping:
         return "Er10 tip reading jumps: no thermocouple on the input; held, clears 3 s after "
                "steady";
+    case TipFault::secondTool:
+        return "Er11 a tool in another connector: held, clears 3 s after it is unplugged";
     }
     return unknown;
 }
@@ -104,7 +106,7 @@ inline Protocol::MilliAmps16 nominalCurrent(std::uint16_t raw) {
                                  Protocol::si::milli<Protocol::si::ampere>};
 }
 
-/// A heater switch of tip 1's loop, as the board has it.
+/// A heater switch of a tip's loop, as the board has it.
 struct HeaterSwitch {
     std::string_view name;
     std::string_view fets;
@@ -115,19 +117,31 @@ struct HeaterSwitch {
 };
 
 inline constexpr HeaterSwitch commonSwitch{"COMMON_SW", "Q9/Q10", "U23", "PA10", "Q9", "Q10"};
-inline constexpr HeaterSwitch tip1Switch{"TIP1_SW", "Q13/Q14", "U25", "PA9", "Q13", "Q14"};
+/// The selected channel's (remote/Outputs.hpp): each has its FET at the tip's TC wire second.
+inline constexpr std::array<HeaterSwitch, Protocol::channels> tipSwitchParts{
+  {{"TIP1_SW", "Q13/Q14", "U25", "PA9", "Q13", "Q14"},
+   {"TIP2_SW", "Q3/Q4", "U20", "PA8", "Q3", "Q4"},
+   {"TIP3_SW1", "Q5/Q6", "U21", "PA6", "Q5", "Q6"}}
+};
 
-/// Which of tip 1's switches was the open one, by the pins: tip1Sw high and tipComSw low = COMMON_SW (idle),
-/// tipComSw high and tip1Sw low = TIP1_SW (forced); both low = both should block.
-enum class OpenSwitch : std::uint8_t { common, tip1, both, none };
+/// Channel 1's for a number no channel has.
+constexpr HeaterSwitch const& tipSwitchPart(std::uint8_t channel) {
+    auto const c
+      = Protocol::connector(channel);   // tweezers: arm A's, the one closed while nothing heats
+    return tipSwitchParts[c >= 1 && c <= Protocol::channels ? c - 1U : 0U];
+}
+
+/// Which switch of the tip's loop was the open one, by the pins: a tip switch high and tipComSw low = COMMON_SW (idle),
+/// tipComSw high and every tip switch low = the tip's (forced); all low = both should block.
+enum class OpenSwitch : std::uint8_t { common, tip, both, none };
 
 constexpr OpenSwitch openSwitch(std::uint16_t pins) {
-    bool const com  = (pins & Protocol::tipComSw) != 0;
-    bool const tip1 = (pins & Protocol::tip1Sw) != 0;
-    return tip1 && !com  ? OpenSwitch::common
-         : com && !tip1  ? OpenSwitch::tip1
-         : !com && !tip1 ? OpenSwitch::both
-                         : OpenSwitch::none;
+    bool const com = (pins & Protocol::tipComSw) != 0;
+    bool const tip = (pins & Protocol::tipSwitches) != 0;
+    return tip && !com  ? OpenSwitch::common
+         : com && !tip  ? OpenSwitch::tip
+         : !com && !tip ? OpenSwitch::both
+                        : OpenSwitch::none;
 }
 
 /// The FET a one-polarity current names: the switch's positive or negative one.
@@ -149,7 +163,8 @@ inline std::string_view faultCauses(std::uint8_t code) {
     case TipFault::noRise:
         return "no rise from cold at full power: a dead or shorted thermocouple, the front end "
                "(U16 LT1789, the U15 "
-               "ADG734 TIP1_TC switch), a reading at the zero rail - or no heat reached the tip";
+               "ADG734 thermocouple select), a reading at the zero rail - or no heat reached the "
+               "tip";
     case TipFault::slowRise:
         return "the heat was not answered: a sensor stuck or reading hot, a reading that falls, "
                "the front end (U16, "
@@ -168,31 +183,39 @@ inline std::string_view faultCauses(std::uint8_t code) {
                "low, the calibration - or a joint taking more heat than the heater gives";
     case TipFault::tooLittleRise:
         return "too little rise for the heater current: the front end's gain (U16 LT1789, RG = "
-               "R40), the calibration";
+               "R40), the calibration; tweezers: an arm whose sensor hardly answers a burst of "
+               "heat - its "
+               "thermocouple or a contact in the plug or the stand";
     case TipFault::noCurrent:
-        return "no current: no cartridge, open heater, a switch that does not close (COMMON_SW / "
-               "TIP1_SW, U23 / "
-               "U25), fuse F3 / F4";
+        return "no current: no cartridge in the selected channel, open heater, a switch that does "
+               "not "
+               "close (COMMON_SW U23, "
+               "the tip's), fuse F3 / F4";
     case TipFault::currentSense:
         return "current sensor zero out of range: U18 ACS725 / its supply, or a one-polarity stuck "
                "switch already "
                "there at boot (it moves the zero by half its current)";
     case TipFault::stuckOn:
         return "current while switched off: a switch that does not open - COMMON_SW (Q9/Q10, U23) "
-               "with tip 1 "
-               "selected, or TIP1_SW (Q13/Q14, U25) while COMMON_SW is forced; or their drive (U3 "
+               "with the tip "
+               "selected, or the tip's own (channel 1: TIP1_SW Q13/Q14, U25) while COMMON_SW is "
+               "forced; or their drive (U3 "
                "TLC59211, PA10 / "
                "PA9)";
     case TipFault::jumping:
         return "the reading jumps: no thermocouple on the input - the cartridge out of the handle "
                "(TC+ on the "
                "floating heater winding) without the remove signal";
+    case TipFault::secondTool:
+        return "two tools plugged in: the connectors share shell and COM, both would heat - unplug "
+               "the other one";
     }
     return unknown;
 }
 
 /// Er9's verdict from what it tripped on: the switch that was open and the FET or the drive.
-inline std::vector<std::string> stuckVerdict(Protocol::StuckSwitch const& s) {
+inline std::vector<std::string> stuckVerdict(Protocol::StuckSwitch const& s,
+                                             HeaterSwitch const&          tipSwitch) {
     std::vector<std::string> out;
     auto const               mA = milliAmps(s.current);
     out.push_back(
@@ -220,20 +243,27 @@ inline std::vector<std::string> stuckVerdict(Protocol::StuckSwitch const& s) {
     };
     switch(openSwitch(s.outputs)) {
     case OpenSwitch::common: out.push_back(named(commonSwitch)); break;
-    case OpenSwitch::tip1:   out.push_back(named(tip1Switch)); break;
-    case OpenSwitch::both:   out.emplace_back("COMMON_SW and TIP1_SW both conduct"); break;
-    case OpenSwitch::none:   out.emplace_back(faultCauses(std::uint8_t{9})); break;
+    case OpenSwitch::tip:    out.push_back(named(tipSwitch)); break;
+    case OpenSwitch::both:
+        out.push_back(std::format("COMMON_SW and {} both conduct", tipSwitch.name));
+        break;
+    case OpenSwitch::none: out.emplace_back(faultCauses(std::uint8_t{9})); break;
     }
     return out;
 }
 
 /// The banner when Er9's safe state did not stop the current (the backup switch fails too).
-inline std::string backupFailBanner(Protocol::MilliAmps16 mean) {
+inline std::string backupFailBanner(Protocol::MilliAmps16 mean,
+                                    HeaterSwitch const&   tipSwitch) {
     return std::format(
-      "Er9 and current still flows after the safe state ({} mean): TIP1_SW conducts too (negative "
-      "current: Q14 shorted; positive: Q13), or its driver U25 / U3 Y4. The station cannot switch "
+      "Er9 and current still flows after the safe state ({} mean): {} conducts too (negative "
+      "current: {} shorted; positive: {}), or its driver {} / U3. The station cannot switch "
       "the heater off: pull the tip, switch the station off.",
-      signedCurrent(mean));
+      signedCurrent(mean),
+      tipSwitch.name,
+      tipSwitch.negativeFet,
+      tipSwitch.positiveFet,
+      tipSwitch.driver);
 }
 
 /// The Suspects panel: a headline per finding, then what it can mean. Empty: nothing to suspect.
@@ -243,18 +273,22 @@ struct Suspects {
 };
 
 /// From the station's last Status and Diagnostics; `backupFail`: the off current Er9's safe state did not stop
-/// (Model::backupFail).
+/// (Model::backupFail); `channel`: the connector the station heats (its tunable).
 inline Suspects suspects(std::optional<Protocol::Status> const&      status,
                          std::optional<Protocol::Diagnostics> const& diagnostics,
-                         std::optional<Protocol::MilliAmps16>        backupFail) {
-    Suspects out;
-    if(backupFail) { out.banner = backupFailBanner(*backupFail); }
+                         std::optional<Protocol::MilliAmps16>        backupFail,
+                         std::uint8_t                                channel = 1) {
+    Suspects    out;
+    auto const& tipPart = tipSwitchPart(channel);
+    if(backupFail) { out.banner = backupFailBanner(*backupFail, tipPart); }
     std::uint8_t const fault = status ? status->tipFault : std::uint8_t{0};
     bool               named = false;   // Er9 named the switch from what it tripped on
     if(fault != 0) {
         out.lines.emplace_back(tipFaultText(fault));
         if(tipFaultOf(fault) == TipFault::stuckOn && diagnostics && diagnostics->stuck) {
-            for(auto& l : stuckVerdict(*diagnostics->stuck)) { out.lines.push_back(std::move(l)); }
+            for(auto& l : stuckVerdict(*diagnostics->stuck, tipPart)) {
+                out.lines.push_back(std::move(l));
+            }
             named = true;
         } else {
             out.lines.emplace_back(faultCauses(fault));
@@ -268,7 +302,7 @@ inline Suspects suspects(std::optional<Protocol::Status> const&      status,
     if(!pos && !neg) { return out; }
     auto const pins = status ? openSwitch(status->outputs) : OpenSwitch::none;
     auto const sw   = pins == OpenSwitch::common ? &commonSwitch
-                    : pins == OpenSwitch::tip1   ? &tip1Switch
+                    : pins == OpenSwitch::tip    ? &tipPart
                                                  : nullptr;
     if(pos != neg) {
         auto const& o  = pos ? off[0] : off[1];
@@ -286,13 +320,16 @@ inline Suspects suspects(std::optional<Protocol::Status> const&      status,
                                             fetFor(*sw, mA),
                                             confirmFet));
         } else if(pins == OpenSwitch::both) {
-            out.lines.emplace_back(
-              "both switches open and still current: COMMON_SW and TIP1_SW both conduct");
+            out.lines.push_back(
+              std::format("both switches open and still current: COMMON_SW and {} both conduct",
+                          tipPart.name));
         } else {
-            out.lines.push_back(std::format(
-              "{} current: Q9 / Q13 shorted for a positive one, Q10 / Q14 for a negative "
-              "one (the open switch's pair)",
-              mA > 0 ? "a positive" : "a negative"));
+            out.lines.push_back(
+              std::format("{} current: Q9 / {} shorted for a positive one, Q10 / {} for a negative "
+                          "one (the open switch's pair)",
+                          mA > 0 ? "a positive" : "a negative",
+                          tipPart.positiveFet,
+                          tipPart.negativeFet));
         }
         return out;
     }
@@ -308,8 +345,9 @@ inline Suspects suspects(std::optional<Protocol::Status> const&      status,
           sw->driver,
           sw->pin));
     } else if(pins == OpenSwitch::both) {
-        out.lines.emplace_back(
-          "both switches open and still current: COMMON_SW and TIP1_SW both conduct");
+        out.lines.push_back(
+          std::format("both switches open and still current: COMMON_SW and {} both conduct",
+                      tipPart.name));
     }
     return out;
 }

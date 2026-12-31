@@ -89,7 +89,7 @@ Protocol::StuckSwitch stuckOn(int           currentMa,
 void live(Tui::Model&    m,
           Tui::TimePoint t,
           std::uint8_t   flags   = 0,
-          std::uint16_t  outputs = Protocol::idleOutputs,
+          std::uint16_t  outputs = Protocol::idleOutputs(1),
           std::uint16_t  forced  = 0,
           std::uint8_t   fault   = 0,
           std::uint32_t  uptime  = 10'000) {
@@ -241,7 +241,7 @@ int main() {
             Protocol::Ack{d.value_or(Protocol::SetTunable{}).seq, Protocol::Ack::Code::refused}
         },
           at(0ms));
-        Test::check(m.answer() == "kp = 0.800: refused (latched)" && m.answerBad(),
+        Test::check(m.answer() == "kp = 0.300: refused (latched)" && m.answerBad(),
                     "refused shown");
     }
 
@@ -306,16 +306,20 @@ int main() {
     {
         auto const t = Tui::Model::dumpLine(Protocol::Report{telemetry(3204, 3200, 7)});
         Test::check(t.starts_with("telemetry tip=320.4 ") && t.contains("set=320.0")
-                      && t.contains("heated=7/10"),
+                      && t.contains("heated=7/10") && !t.contains("tipB"),
                     t.c_str());
+        auto two     = telemetry(3204, 3200, 7);
+        two.armB     = Protocol::ArmB{.tip = deci(3187), .pid = two.pid, .current = {}};
+        auto const b = Tui::Model::dumpLine(Protocol::Report{two});
+        Test::check(b.contains(" tipB=318.7 pidB="), b.c_str());
         auto const v = Tui::Model::dumpLine(Protocol::Report{
           Protocol::Tunables{Remote::defaults(), Remote::defaults()}
         });
-        Test::check(v.contains("kp=0.800") && v.contains("solder temp=320")
+        Test::check(v.contains("kp=0.300") && v.contains("solder temp=320")
                       && v.contains("unsaved=-"),
                     v.c_str());
         auto inUse    = Remote::defaults();
-        inUse.kp      = Protocol::Kp{std::uint16_t{400}, Protocol::milliOf<Protocol::perDegC>};
+        inUse.kp      = Protocol::Kp{std::uint16_t{450}, Protocol::milliOf<Protocol::perDegC>};
         inUse.standby = Protocol::Seconds16{60};
         auto const u  = Tui::Model::dumpLine(Protocol::Report{
           Protocol::Tunables{inUse, Remote::defaults()}
@@ -486,7 +490,7 @@ int main() {
         Test::check(m.handAnswer() == "sent: release all (left the debug page)",
                     m.handAnswer().c_str());
         // the station still says something is forced (a --dump force= of another): released too, once a second
-        live(m, at(2'000ms), 0, Protocol::idleOutputs, Protocol::sleepSw);
+        live(m, at(2'000ms), 0, Protocol::idleOutputs(1), Protocol::sleepSw);
         auto const q = m.handRelease(at(2'100ms), "quit");
         Test::check(q && q->mask == 0, "the station's force released on quit");
         Test::check(!m.handRelease(at(2'200ms), "quit"), "not twice within the second");
@@ -524,12 +528,12 @@ int main() {
         Test::check(none.stationText == "-" && none.levelText == "-" && none.askedText == "station",
                     "before a Status");
         static_cast<void>(tipComSwOn(m, at(10ms)));
-        live(m, at(20ms), 0, Protocol::idleOutputs, 0);   // not forced yet: the pin low
+        live(m, at(20ms), 0, Protocol::idleOutputs(1), 0);   // not forced yet: the pin low
         auto const pending = m.outputRow(0);
         Test::check(pending.askedText == "ON" && pending.stationText == "own"
                       && pending.levelText == "low" && pending.mismatch,
                     "asked ON, pin low: marked");
-        live(m, at(30ms), 0, Protocol::idleOutputs | Protocol::tipComSw, Protocol::tipComSw);
+        live(m, at(30ms), 0, Protocol::idleOutputs(1) | Protocol::tipComSw, Protocol::tipComSw);
         auto const taken = m.outputRow(0);
         Test::check(taken.stationText == "forced" && taken.levelText == "high" && !taken.mismatch,
                     "forced, high");
@@ -572,7 +576,7 @@ int main() {
                     m.handAnswer().c_str());
         // the tunables' answer is not touched by a hand Ack
         Test::check(m.answer().empty(), "the tunables' answer stays");
-        live(m, at(80ms), 0, Protocol::idleOutputs, 0, 0, 5);   // uptime back: a reset
+        live(m, at(80ms), 0, Protocol::idleOutputs(1), 0, 0, 5);   // uptime back: a reset
         Test::check(!m.hand().forcing() && m.handAnswer().contains("reset"),
                     m.handAnswer().c_str());
         static_cast<void>(tipComSwOn(m, at(90ms)));
@@ -601,7 +605,7 @@ int main() {
         auto const line = Tui::Model::dumpLine(
           Protocol::Report{diagnostics(off(-11'700, -12'222),
                                        off(3, 9),
-                                       stuckOn(-12'222, true, 3, 0, Protocol::idleOutputs))});
+                                       stuckOn(-12'222, true, 3, 0, Protocol::idleOutputs(1)))});
         Test::check(line.contains(
                       "off=+-11700/-12222/50,-3/9/50 stuck=-12222@+:3/0 stuckOut=tip1Sw,tip1TcSw"),
                     line.c_str());
@@ -636,7 +640,23 @@ int main() {
           joined(er9(stuckOn(-9'000, true, 3, 0, 0)), "COMMON_SW and TIP1_SW both conduct"),
           "both open, still current");
         Protocol::Status st{};
-        st.tipFault        = 9;
+        st.tipFault = 9;
+        Test::check(
+          joined(
+            Tui::suspects(
+              st,
+              diagnostics(off(0, 0), off(0, 0), stuckOn(-12'222, true, 3, 0, Protocol::tipComSw)),
+              std::nullopt,
+              2),
+            "TIP2_SW (Q3/Q4, driver U20): Q4"),
+          "channel 2 selected: its own switch");
+        auto const idle2 = Tui::suspects(
+          st,
+          diagnostics(off(0, 0), off(0, 0), stuckOn(-12'222, true, 3, 0, Protocol::idleOutputs(2))),
+          std::nullopt,
+          2);
+        Test::check(joined(idle2, "COMMON_SW (Q9/Q10, driver U23): Q10"),
+                    "channel 2 idle: the common switch");
         auto const generic = Tui::suspects(st, diagnostics(off(0, 0), off(0, 0)), std::nullopt);
         Test::check(joined(generic, "a switch that does not open"),
                     "Er9 without stuck: the generic text");
@@ -652,7 +672,7 @@ int main() {
         st.tipFault = 7;
         Test::check(joined(Tui::suspects(st, std::nullopt, std::nullopt), "fuse F3 / F4"), "Er7");
         st.tipFault     = 0;
-        st.outputs      = Protocol::idleOutputs;
+        st.outputs      = Protocol::idleOutputs(1);
         auto const leak = Tui::suspects(st, diagnostics(off(-400, -800), off(2, 8)), std::nullopt);
         Test::check(joined(leak, "a switch is starting to leak, one FET") && joined(leak, "Q10"),
                     "one polarity at 0.8 A, no fault: COMMON_SW Q10 leaks");
@@ -673,7 +693,7 @@ int main() {
         live(m, at(0ms), Protocol::Flag::tipNotHeating | Protocol::Flag::latched, 0, 0, 9);
         auto const tripped = diagnostics(off(-11'700, -12'200),
                                          off(2, 8),
-                                         stuckOn(-12'200, true, 3, 0, Protocol::idleOutputs));
+                                         stuckOn(-12'200, true, 3, 0, Protocol::idleOutputs(1)));
         m.apply(Protocol::Report{tripped}, at(100ms));
         Test::check(!m.backupFail(), "the first still holds the half-cycles before the trip");
         m.apply(Protocol::Report{tripped}, at(1'100ms));
@@ -686,21 +706,24 @@ int main() {
                     s.banner.c_str());
         Test::check(joined(s, "Q10 shorted"), "COMMON_SW named from the trip as well");
         m.apply(
-          Protocol::Report{
-            diagnostics(off(1, 5), off(2, 8), stuckOn(-12'200, true, 3, 0, Protocol::idleOutputs))},
+          Protocol::Report{diagnostics(off(1, 5),
+                                       off(2, 8),
+                                       stuckOn(-12'200, true, 3, 0, Protocol::idleOutputs(1)))},
           at(2'100ms));
         Test::check(m.backupFail().has_value(), "kept once the tip is pulled");
-        live(m, at(3'000ms), 0, Protocol::idleOutputs, 0, 0, 5);   // a reset
+        live(m, at(3'000ms), 0, Protocol::idleOutputs(1), 0, 0, 5);   // a reset
         Test::check(!m.backupFail(), "a reset forgets it");
         Tui::Model n;
         live(n, at(0ms), 0, 0, 0, 9);
         n.apply(
-          Protocol::Report{
-            diagnostics(off(1, 5), off(2, 8), stuckOn(-12'200, true, 3, 0, Protocol::idleOutputs))},
+          Protocol::Report{diagnostics(off(1, 5),
+                                       off(2, 8),
+                                       stuckOn(-12'200, true, 3, 0, Protocol::idleOutputs(1)))},
           at(100ms));
         n.apply(
-          Protocol::Report{
-            diagnostics(off(1, 5), off(2, 8), stuckOn(-12'200, true, 3, 0, Protocol::idleOutputs))},
+          Protocol::Report{diagnostics(off(1, 5),
+                                       off(2, 8),
+                                       stuckOn(-12'200, true, 3, 0, Protocol::idleOutputs(1)))},
           at(1'100ms));
         Test::check(!n.backupFail(), "the safe state stopped it: no banner");
     }
@@ -825,27 +848,276 @@ int main() {
         Test::check(setRows >= 3, "the step is drawn across the rows between");
     }
 
-    Test::testCase("the duty chart and the big digits");
+    Test::testCase("power, current and duty, and the big digits");
     {
-        std::deque<Tui::Sample> h(20, Tui::Sample{deci(0), deci(0), deci(0), deci(0), {}, 10, 5});
-        auto const              d = Tui::dutyChart(h, 20, 16, 3);
-        Test::check(d.rows.size() == 3, "three rows");
-        Test::check(count(d.rows[2].runs.back().text, "█") == 10
-                      && count(d.rows[1].runs.back().text, "▄") == 10
-                      && count(d.rows[0].runs.back().text, " ") == 10,
-                    "half duty: the bottom full, the middle half, the top empty");
-        Test::check(d.rows[0].axis.contains("100%") && d.rows[2].axis.contains("0%"), "the axis");
-        std::deque<Tui::Sample> little(20,
-                                       Tui::Sample{deci(0), deci(0), deci(0), deci(0), {}, 100, 1});
-        auto const              l = Tui::dutyChart(little, 20, 16, 3);
-        Test::check(count(l.rows[2].runs.back().text, "▁") == 10, "1 % still shows");
-        auto const half
-          = Tui::dutyChart(std::deque<Tui::Sample>(h.begin(), h.begin() + 10), 20, 16, 3);
-        Test::check(half.rows[2].runs.front().style.empty()
-                      && half.rows[2].runs.back().style == "duty",
-                    "a short history at the right");
+        auto const sample = [](int peakMa, int heated, int of, bool on48 = false) {
+            Tui::Sample x{deci(0),
+                          deci(0),
+                          deci(0),
+                          deci(0),
+                          {},
+                          static_cast<std::uint8_t>(of),
+                          static_cast<std::uint8_t>(heated)};
+            x.current[0] = {.peak       = mA(peakMa),
+                            .halfCycles = static_cast<std::uint8_t>(heated),
+                            .clipped    = false};
+            x.supply48   = on48;
+            return x;
+        };
+        std::deque<Tui::Sample> const h(20, sample(12'000, 5, 10));
+        using Tui::Graph;
+        Test::check(near(Tui::graphValue(h, 19, Graph::duty, 0), 50), "half duty: 50 %");
+        Test::check(near(Tui::graphValue(h, 19, Graph::current, 0), 12), "the peak in A");
+        Test::check(std::abs(Tui::graphValue(h, 19, Graph::power, 0) - 101.82) < 0.01,
+                    "24 V x 12 A / sqrt 2 over half the time: 101.8 W");
+        std::deque<Tui::Sample> const high(20, sample(12'000, 5, 10, true));
+        Test::check(std::abs(Tui::graphValue(high, 19, Graph::power, 0) - 203.65) < 0.01,
+                    "twice that at 48 V");
+        Test::check(std::isnan(Tui::graphValue(h, 19, Graph::power, 1)), "no arm B: no value");
+        std::deque<Tui::Sample> const off(20, sample(0, 0, 10));
+        Test::check(std::isnan(Tui::graphValue(off, 19, Graph::current, 0))
+                      && near(Tui::graphValue(off, 19, Graph::power, 0), 0),
+                    "heater off: no current known, 0 W");
+        // blocks of ten on, ten off: smoothed over a second
+        std::deque<Tui::Sample> blocks;
+        for(int i = 0; i != 40; ++i) { blocks.push_back(sample(12'000, i % 2 == 0 ? 10 : 0, 10)); }
+        Test::check(near(Tui::graphValue(blocks, 39, Graph::duty, 0), 50)
+                      && near(Tui::graphValue(blocks, 38, Graph::duty, 0), 50),
+                    "a mean over a second");
+        Test::check(Tui::graphText(h, Graph::power, 0) == "102 W"
+                      && Tui::graphText(h, Graph::current, 0) == "12.0 A"
+                      && Tui::graphText(h, Graph::duty, 0) == "50 %"
+                      && Tui::graphText(off, Graph::current, 0) == "-"
+                      && Tui::graphText({}, Graph::power, 0) == "-",
+                    "as the head says it");
+
+        auto const d = Tui::graphChart(h, 20, 16, 4, Graph::duty);
+        Test::check(d.rows.size() == 4 && near(d.low, 0) && near(d.high, 100), "duty: 0..100");
+        Test::check(d.rows[0].axis.contains("100") && d.rows[3].axis.contains('0'), "the axis");
+        auto const half  = Tui::graphChart(std::deque<Tui::Sample>(h.begin(), h.begin() + 10),
+                                           20,
+                                           16,
+                                           4,
+                                           Graph::duty);
+        bool       right = false;
+        for(auto const& row : half.rows) {
+            right = right
+                 || (row.runs.size() == 2 && row.runs.front().style.empty()
+                     && row.runs.back().style == "tip");
+        }
+        Test::check(right, "a short history at the right");
+        auto const none = Tui::graphChart({}, 20, 16, 4, Graph::current);
+        Test::check(none.rows.size() == 4 && near(none.low, 0) && none.high >= 15,
+                    "empty: from 0 A");
         auto const big = Tui::bigText("1.5");
         Test::check(count(big, "\n") == 2, "three rows");
+    }
+
+    Test::testCase("two arms: apart or in one graph");
+    {
+        std::deque<Tui::Sample> h;
+        for(int i = 0; i != 100; ++i) {
+            Tui::Sample x{deci(2'000), deci(0), deci(0), deci(3'000), {}, 10, 0};
+            x.tipB = deci(2'500);
+            h.push_back(x);
+        }
+        auto const has = [](Tui::Chart const& c, std::string_view style) {
+            return std::ranges::any_of(c.rows, [&](auto const& row) {
+                return std::ranges::any_of(row.runs,
+                                           [&](auto const& r) { return r.style == style; });
+            });
+        };
+        auto const all = Tui::temperatureChart(h, 100, 46, 10);
+        auto const a   = Tui::temperatureChart(h, 100, 46, 10, Tui::Arms::onlyA);
+        auto const b   = Tui::temperatureChart(h, 100, 46, 10, Tui::Arms::onlyB);
+        Test::check(has(all, "tip") && has(all, "arm-b") && has(all, "set"), "one graph: both");
+        Test::check(has(a, "tip") && !has(a, "arm-b") && has(a, "set"), "arm A alone");
+        Test::check(!has(b, "tip") && has(b, "arm-b") && has(b, "set"), "arm B alone");
+        Test::check(b.low > 200 && near(a.low, 200), "on its own scale");
+        // the same value in both: cell by cell in turns, none hidden
+        for(auto& x : h) { x.tipB = x.tip; }
+        auto const same = Tui::temperatureChart(h, 100, 46, 10);
+        Test::check(has(same, "tip") && has(same, "arm-b"), "both visible on one line");
+    }
+
+    Test::testCase("the graphs share the rows, the last ones go when the window is low");
+    {
+        auto const wide = Tui::layout(40, 1, 2);
+        Test::check(wide.others == 2 && wide.temperatureRows == 29, "one temperature, two more");
+        auto const two = Tui::layout(40, 2, 2);
+        Test::check(two.others == 2 && two.temperatureRows == 14, "two temperatures, two more");
+        auto const low = Tui::layout(17, 2, 4);
+        Test::check(low.others == 1 && low.temperatureRows == 5, "room for one");
+        auto const none = Tui::layout(6, 1, 4);
+        Test::check(none.others == 0 && none.temperatureRows == 5, "room for none");
+        for(std::size_t rows = 10; rows != 80; ++rows) {
+            for(std::size_t t = 1; t != 3; ++t) {
+                for(std::size_t wanted = 0; wanted != 5; ++wanted) {
+                    auto const l = Tui::layout(rows, t, wanted);
+                    Test::check(t * (l.temperatureRows + 1) + l.others * (Tui::otherRows + 1)
+                                  <= rows,
+                                "never too high");
+                }
+            }
+        }
+    }
+
+    Test::testCase("the tools: which connector, what is known");
+    {
+        using Protocol::Socket;
+        Protocol::Tools t{};
+        t.selected = 1;
+        t.sockets  = {Socket::tool, Socket::empty, Socket::unknown};
+        auto rows  = Tui::toolRows(t);
+        Test::check(rows[0].selected && rows[0].where == "CH1 J11" && rows[0].what == "a tool"
+                      && rows[0].detail.contains("first heat"),
+                    "a tool, its type not known before it heated");
+        Test::check(rows[1].what == "empty" && rows[2].what == "?", "the others");
+        Test::check(!Tui::undecided(t), "nothing to choose");
+        t.type    = Cartridge::Type::c245;
+        t.namedBy = mA(12'150);
+        rows      = Tui::toolRows(t);
+        Test::check(rows[0].what == "C245" && rows[0].detail == "24 V, told by 12.2 A", "named");
+        t.type     = Cartridge::Type::c470;
+        t.supply48 = true;
+        Test::check(Tui::toolRows(t)[0].detail.starts_with("48 V"), "a C470 at 48 V");
+
+        // a second one next to it, then only that one
+        t.sockets[1]  = Socket::tool;
+        t.readings[1] = deci(270);
+        rows          = Tui::toolRows(t);
+        Test::check(rows[1].cls == "warn"
+                      && rows[1].detail == "27 °C, pull it: it would be heated too",
+                    "second tool");
+        t.sockets[0] = Socket::empty;
+        Test::check(Tui::toolRows(t)[1].detail.contains("not selected"), "says so");
+        Test::check(!Tui::undecided(t), "one: the station follows it");
+        t.sockets[2] = Socket::tool;
+        Test::check(Tui::undecided(t), "two: a person's choice");
+        Test::check(Tui::toolsLine(t)
+                      == "tools selected=1 J11=empty J10=tool:27.0 J9=tool:0.0 armB=- type=C470 supply=48 named=12150",
+                    "--dump's line");
+
+        Protocol::Tools w{};
+        w.selected = 4;
+        w.sockets  = {Socket::empty, Socket::empty, Socket::tool};
+        w.armB     = Socket::tool;
+        Test::check(Tui::toolRows(w)[2].what == "checking" && Tui::toolRows(w)[2].selected,
+                    "J9: not said before it is known");
+        w.type = Cartridge::Type::c120;
+        Test::check(Tui::toolRows(w)[2].what == "tweezers 2x C120", "tweezers in J9");
+        w.type = Cartridge::Type::unknown;
+        w.armB = Socket::empty;
+        Test::check(Tui::toolRows(w)[2].what == "arm B open" && Tui::toolRows(w)[2].cls == "warn",
+                    "one tip missing");
+        w.sockets[2] = Socket::empty;
+        Test::check(Tui::toolRows(w)[2].what == "empty", "nothing at all");
+        w.armB = Socket::tool;
+        Test::check(Tui::toolRows(w)[2].what == "arm A open", "the other");
+        Test::check(Tui::selectionWarning(3).contains("CH3"), "what a click does");
+    }
+
+    Test::testCase("the front as text");
+    {
+        Front::Shown s{
+          .text   = {'3', '2', '0'},
+          .points = 2,
+          .blink  = false,
+          .led    = {}
+        };
+        Test::check(Tui::digits(s) == "32.0", "connector 2's point");
+        s.points = 0;
+        Test::check(Tui::digits(s) == "320", "none");
+        for(std::size_t i = 0; i != Front::leds; ++i) {
+            Test::check(Tui::name(static_cast<Front::Led>(i)) != "?", "every light has a name");
+        }
+    }
+
+    Test::testCase("the events: tools, faults, states, heat-ups, a reset");
+    {
+        using Protocol::Socket;
+        Tui::Model m;
+        auto const newest
+          = [&] { return m.events().empty() ? std::string{"-"} : m.events().front().text; };
+        m.apply(Protocol::Report{status(1'000)}, at(0ms));
+        Test::check(newest() == "-", "the first status is no event");
+        Protocol::Tools t{};
+        t.selected = 1;
+        t.sockets  = {Socket::empty, Socket::empty, Socket::empty};
+        m.apply(Protocol::Report{t}, at(1ms));
+        Test::check(newest() == "CH1 J11 selected", "the selection first");
+        auto const before = m.events().size();
+        m.apply(Protocol::Report{t}, at(2ms));
+        Test::check(m.events().size() == before, "the same again: nothing");
+        t.sockets[1] = Socket::tool;
+        m.apply(Protocol::Report{t}, at(3ms));
+        Test::check(newest() == "J10: a tool", "found");
+        t.sockets[1] = Socket::empty;
+        m.apply(Protocol::Report{t}, at(4ms));
+        Test::check(newest() == "J10: empty", "pulled");
+        t.type    = Cartridge::Type::c245;
+        t.namedBy = mA(12'100);
+        m.apply(Protocol::Report{t}, at(5ms));
+        Test::check(newest() == "J11: a C245 (drew 12.1 A)", "named");
+        t.selected = 4;
+        t.armB     = Socket::tool;
+        m.apply(Protocol::Report{t}, at(6ms));
+        Test::check(newest() == "CH4 J9 selected", "another selection");
+
+        auto s     = status(2'000);
+        s.tipFault = 11;
+        m.apply(Protocol::Report{s}, at(7ms));
+        Test::check(newest().starts_with("Er11 a tool in another connector")
+                      && m.events().front().cls == "warn",
+                    "a held fault");
+        m.apply(Protocol::Report{status(3'000)}, at(8ms));
+        Test::check(newest() == "Er11 is gone", "and its end");
+        s          = status(4'000, Protocol::Flag::tipNotHeating);
+        s.tipFault = 9;
+        m.apply(Protocol::Report{s}, at(9ms));
+        Test::check(m.events().front().cls == "bad", "a latched one");
+        m.apply(Protocol::Report{status(100)}, at(10ms));
+        Test::check(newest() == "the station started again" && !m.tools(),
+                    "a reset forgets the tools");
+
+        m.apply(Protocol::Report{telemetry(250, 3'000, 10)}, at(1'000ms));
+        m.apply(Protocol::Report{telemetry(2'900, 3'000, 10)}, at(3'000ms));
+        Test::check(newest() == "the station started again", "not there yet");
+        m.apply(Protocol::Report{telemetry(2'960, 3'000, 10)}, at(4'200ms));
+        Test::check(newest() == "25 to 300 °C in 3.2 s", "the heat-up's time");
+        auto const n = m.events().size();
+        m.apply(Protocol::Report{telemetry(2'500, 3'000, 10)}, at(5'000ms));
+        m.apply(Protocol::Report{telemetry(3'000, 3'000, 10)}, at(6'000ms));
+        Test::check(m.events().size() == n, "a dip at a joint is no heat-up");
+        // plugged in with the setpoint unchanged: timed from the end of Er10
+        s          = status(200'000);
+        s.tipFault = 10;
+        m.apply(Protocol::Report{s}, at(6'100ms));
+        m.apply(Protocol::Report{telemetry(3'600, 3'000, 0)}, at(6'200ms));
+        m.apply(Protocol::Report{status(201'000)}, at(6'300ms));
+        m.apply(Protocol::Report{telemetry(300, 3'000, 10)}, at(6'400ms));
+        m.apply(Protocol::Report{telemetry(2'980, 3'000, 10)}, at(8'900ms));
+        Test::check(newest() == "30 to 300 °C in 2.5 s", newest().c_str());
+        for(int i = 0; i != 300; ++i) {
+            t.sockets[1] = i % 2 == 0 ? Socket::tool : Socket::empty;
+            m.apply(Protocol::Report{t}, at(9'000ms));
+        }
+        Test::check(m.events().size() == Tui::eventsKept, "a bounded list");
+    }
+
+    Test::testCase("heater off by its gains, the connector's tunable");
+    {
+        Tui::Model m;
+        Test::check(!m.gainsAreZero(), "nothing known yet");
+        Protocol::Tunables t{};
+        t.values = Remote::defaults();
+        m.apply(Protocol::Report{t}, at(0ms));
+        Test::check(!m.gainsAreZero(), "the defaults heat");
+        t.values.kp = {};
+        t.values.ki = {};
+        m.apply(Protocol::Report{t}, at(1ms));
+        Test::check(m.gainsAreZero(), "both 0");
+        Test::check(m.selectChannel(4) && !m.selectChannel(0) && !m.selectChannel(5), "1..4 only");
     }
 
     Test::testCase("frames from the host's reader");

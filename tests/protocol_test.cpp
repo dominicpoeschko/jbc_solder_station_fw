@@ -55,6 +55,8 @@ struct WideSet {
                  Protocol::Millis16,
                  Protocol::Seconds16,
                  Protocol::Seconds16,
+                 Protocol::Channel,
+                 Protocol::Loudness,
                  Protocol::Seconds16>
       value;
 };
@@ -119,6 +121,7 @@ int main() {
     Test::testCase("every report");
     Test::check(roundTrip(Report{Telemetry{}}), "Telemetry");
     Test::check(roundTrip(Report{Status{}}), "Status");
+    Test::check(roundTrip(Report{Tools{}}), "Tools");
     Test::check(roundTrip(Report{Diagnostics{}}), "Diagnostics");
     {
         Diagnostics largest{};
@@ -163,22 +166,28 @@ int main() {
     {
         // the tunable's index is the variant's: one past them does not decode (no Ack, a malformed frame)
         WideSet last{.seq = 1, .value = {}};
-        last.value.emplace<Remote::sleepDelay>(Seconds16{42});
+        last.value.emplace<Remote::sound>(Protocol::silent);
         WideSet past{.seq = 2, .value = {}};
         past.value.emplace<Remote::count>(Seconds16{42});
         auto const  out = through<Command>(WideCommand{last});
         auto const* s   = std::get_if<SetTunable>(&out);
-        Test::check(s != nullptr && s->value.index() == Remote::sleepDelay
-                      && *std::get_if<Remote::sleepDelay>(&s->value) == Seconds16{42},
+        Test::check(s != nullptr && s->value.index() == Remote::sound
+                      && *std::get_if<Remote::sound>(&s->value) == Protocol::silent,
                     "the last tunable, from a wider host");
         Test::check(!unpacks<Command>(WideCommand{past}), "a tunable past the station's: refused");
     }
     {
         Status in{};
-        in.state        = State::shutdown;
-        in.adc          = AdcState::waitHeaterTurnOff;
-        in.flags        = Flag::latched | Flag::tipRemoved;
-        in.ledR         = 10;
+        in.state = State::shutdown;
+        in.adc   = AdcState::waitHeaterTurnOff;
+        in.flags = Flag::latched | Flag::tipRemoved;
+        in.front = {
+          .text   = {'S', 'L', 'P'},
+          .points = 4,
+          .blink  = true,
+          .led    = Front::Led::sleep
+        };
+        in.sound        = Front::Sound::endSoon;
         in.preset       = DegC{std::uint16_t{512}, si::degree_Celsius};
         in.uptime       = Uptime{4'294'967'296ULL + 3'600'123ULL};   // past 2^32 ms: 49.7 days
         in.latchIn      = Seconds32{};
@@ -186,7 +195,8 @@ int main() {
         auto const* s   = std::get_if<Status>(&out);
         Test::check(s != nullptr && s->state == State::shutdown
                       && s->adc == AdcState::waitHeaterTurnOff
-                      && s->flags == (Flag::latched | Flag::tipRemoved) && s->ledR == 10
+                      && s->flags == (Flag::latched | Flag::tipRemoved) && s->front == in.front
+                      && s->sound == Front::Sound::endSoon
                       && s->preset == DegC{std::uint16_t{512}, si::degree_Celsius}
                       && s->uptime == Uptime{4'294'967'296ULL + 3'600'123ULL},
                     "Status fields");
@@ -236,8 +246,24 @@ int main() {
         Test::check(t != nullptr && t->tip == DeciDegC{std::int16_t{-12}, deciDegC}
                       && t->tipMax == DeciDegC{std::int16_t{4'500}, deciDegC}
                       && t->pid == HalfCycles100{std::uint16_t{1'000}, hundredths}
-                      && t->heatedCycles == 7,
+                      && t->heatedCycles == 7 && !t->armB,
                     "Telemetry fields");
+        constexpr auto mA = mp_units::si::milli<mp_units::si::ampere>;
+        in.armB           = ArmB{
+          .tip = DeciDegC{std::int16_t{3'201}, deciDegC},
+          .pid = HalfCycles100{std::uint16_t{420}, hundredths},
+          .current
+          = {.peak = MilliAmps16{std::int16_t{13'600}, mA}, .halfCycles = 3, .clipped = true}
+        };
+        auto const  both = through(Report{in});
+        auto const* u    = std::get_if<Telemetry>(&both);
+        Test::check(u != nullptr && u->armB
+                      && u->armB->tip == DeciDegC{std::int16_t{3'201}, deciDegC}
+                      && u->armB->pid == HalfCycles100{std::uint16_t{420}, hundredths}
+                      && u->armB->current.peak == MilliAmps16{std::int16_t{13'600}, mA}
+                      && u->armB->current.halfCycles == 3 && u->armB->current.clipped
+                      && u->current.halfCycles == 0,
+                    "Telemetry: tweezers' arm B");
     }
 
     {

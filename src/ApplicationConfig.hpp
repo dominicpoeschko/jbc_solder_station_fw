@@ -9,6 +9,7 @@
 #include "Temperature.hpp"
 #include "ZeroCrossDetector.hpp"
 #include "kvasir/Devices/OneWire.hpp"
+#include "kvasir/Runtime/StackUsage.hpp"
 #include "kvasir/Runtime/Standard.hpp"
 #include "kvasir/Util/SaturatingValue.hpp"
 #include "kvasir/Util/using_literals.hpp"
@@ -136,16 +137,15 @@ using HeaterGainUnit = std::milli;
 using HeaterTimeUnit = std::chrono::milliseconds;
 using HeaterPid      = Kvasir::Control::Pid<std::int32_t, HeaterGainUnit, HeaterTimeUnit>;
 
-// Every half-cycle (Temp::adcCallback, since 2026-11-07; plans/jbc_measurement_control/control.md, C3): kp 0.8
-// (8 % of full power per °C), ki 1.0 per °C and second, kd 0.1 s on the measurement (positive: it damps - it brakes the
-// heat-up by the rise rate, ~kp x the heater-to-sensor lag, so a sensor behind the heater does not overshoot), tau
-// 0.1 s; output 0..1000 per mille of full power. Simulated: 20 -> 350 °C in 2.6 s (6.4 s with the PD before it: kp
-// 0.3, kd 0.2 s, tau 0.7 s at 10 Hz braked ~110 °C early), overshoot <= 2.9 °C over every plant variant, no droop.
-// Conversion noise above ~1 °C RMS: tau 0.2 s.
-inline constexpr HeaterPid::Gains heaterGains{.kp     = 800,
-                                              .ki     = 1000,
+// At every reading that counts (Temp::adcCallback, once a HeatFrame): kp 0.3 (3 % of full power per °C), ki
+// 0.05 per °C and second, kd 0.1 s on the measurement (positive: it brakes the heat-up by the rise rate, for a reading
+// that comes ~0.3 s behind the heat), tau 0.4 s; output 0..1000 per mille of full power. From a sweep on the tip fitted to
+// a recorded C245, the amplifier's memory of the heat included (2026-12-29, tests/heater_control_test.cpp): the tip itself
+// overshoots by 2-4 °C and swings by 2 °C at the setpoint (kp 0.4, ki 0.2, tau 0.1 s: 5-8 °C and 7 °C).
+inline constexpr HeaterPid::Gains heaterGains{.kp     = 300,
+                                              .ki     = 50,
                                               .kd     = 100,
-                                              .tau    = 100,
+                                              .tau    = 400,
                                               .outMin = 0,
                                               .outMax = 1000};
 
@@ -212,24 +212,29 @@ struct HalfCycleIsr {
     using Isr = Kvasir::Nvic::Isr<std::addressof(onIsr), std::remove_const_t<InterruptIndex>>;
 };
 
-using Startup = Kvasir::Startup::Startup<HW::ClockSettings,
-                                         HW::ComBackend,
-                                         Runtime,
-                                         Clock,
-                                         I2C,
-                                         // the EIC's clock and enable; ZCD, RotaryEncoder and
-                                         // Button bring their own EXTINT lines. The app drives
-                                         // Button::handler() itself.
-                                         Eic,
-                                         ZCD,
-                                         RotaryEncoder,
-                                         Button,
-                                         Evsys,
-                                         AdcIsr,
-                                         HalfCycleIsr,
-                                         Dma,
-                                         RemoteUart,
-                                         HW::PinConfig>;
+using Startup = Kvasir::Startup::Startup<
+  HW::ClockSettings,
+  HW::ComBackend,
+  Runtime,
+  // the stack painted at boot: `kvasir_bench.py stack` reads its peak (180 B
+  // between the static bound and the stack in sanitize, 2026-12-29)
+  Kvasir::StackUsage,
+  Clock,
+  I2C,
+  // the EIC's clock and enable; ZCD, RotaryEncoder and
+  // Button bring their own EXTINT lines. The app drives
+  // Button::handler() itself.
+  Eic,
+  ZCD,
+  RotaryEncoder,
+  Button,
+  Evsys,
+  AdcIsr,
+  HalfCycleIsr,
+  Dma,
+  RemoteUart,
+  HW::BuzzerTone,
+  HW::PinConfig>;
 
 // The image's safe state (every Hook::SafeState entry of the list) is what each fatal path does first.
 template<>

@@ -103,6 +103,8 @@ function(jbc_test name)
 endfunction()
 
 jbc_test(protocol_test)
+# what the LED, the digits and the buzzer say in every state (src/Signals.hpp)
+jbc_test(signals_test)
 jbc_test(handler_test)
 # the heater's tip guard (src/TipGuard.hpp) in a closed loop with a simulated tip: healthy heat-ups pass, dead, stuck
 # and open sensors trip and the heater stays off
@@ -113,6 +115,17 @@ target_include_directories(tip_guard_test SYSTEM PRIVATE ${KVASIR_ROOT}/src)
 # heat
 jbc_test(heater_control_test)
 target_include_directories(heater_control_test SYSTEM PRIVATE ${KVASIR_ROOT}/src)
+# which cartridge a heater current means, and when it gets 48 V (src/Cartridge.hpp)
+jbc_test(cartridge_test)
+# The connectors' outputs (src/remote/Outputs.hpp) on a model of the board's thermocouple switch
+jbc_test(channel_test)
+# the fixed order of heat, holder sensing and reading (src/HeatFrame.hpp) at every duty
+jbc_test(heat_frame_test)
+# the look at the other connectors for a second tool (src/SecondTool.hpp), slot by slot; Er11 in a loop: tip_guard_test
+jbc_test(second_tool_test)
+# tweezers on channel 3 (src/Tweezers.hpp): two simulated arms, a shared joint, the mains half-waves, broken parts
+jbc_test(tweezers_test)
+target_include_directories(tweezers_test SYSTEM PRIVATE ${KVASIR_ROOT}/src)
 # the ADC interrupt's integer tip arithmetic (src/TipReading.hpp) against the float it replaced, every input
 jbc_test(tip_reading_test)
 # jbc_tui's model and graphs (tui/Model.hpp, tui/Plot.hpp) and the host's frame reader (host/Frames.hpp): no RTXUI, no

@@ -4,10 +4,14 @@
 
 #include "HWConfig.hpp"
 #include "HalfCycleTimer.hpp"
+#include "HeatFrame.hpp"
+#include "J9Tool.hpp"
+#include "SecondTool.hpp"
 #include "TimingConfig.hpp"
 #include "TipGuard.hpp"
 #include "TipReading.hpp"
 #include "TipStats.hpp"
+#include "Tweezers.hpp"
 #include "remote/Outputs.hpp"
 #include "remote/Units.hpp"
 
@@ -18,6 +22,7 @@
 #include <cmath>
 #include <kvasir/Atomic/CriticalSection.hpp>
 #include <kvasir/Control/Pid.hpp>
+#include <optional>
 #include <tuple>
 
 #pragma once
@@ -29,13 +34,14 @@ struct Temp {
     /// 0.01 °C integers (TipReading.hpp); the guard takes them as floats.
     using Centi = TipReading::Centi;
 
-    /// The PID's output as heated half-cycles, every half-cycle (TipReading::Delivery): evenly spread, the two mains
-    /// polarities within one half-cycle of each other - no DC into the transformer. Until 2026-11-07 the PID ran every
-    /// 10 half-cycles and heated its on-cycles first (plans/jbc_measurement_control/control.md).
-    TipReading::Delivery delivery{};
-    /// Er1's "full power" (TipGuard::powerUpdate): the PID's output above this, per mille - where the burst before
-    /// heated all of its 10 half-cycles (ceil(out / 100 - 0.2) = 10), so Er1's window starts as it did.
-    static constexpr std::int32_t fullPowerAbove = 920;
+    /// When the reading counts, the holder is sensed and the PID's heat goes out (HeatFrame.hpp): advanced by every tip
+    /// conversion, and only there.
+    HeatFrame    frame{};
+    std::int32_t lastOut{};   // the PID's output at the last reading
+    /// The cartridge by its current, and the winding switch that follows it (Cartridge.hpp). The interrupt's.
+    Cartridge::Selector cartridge{};
+    Cartridge::Type appliedType{Cartridge::Type::unknown};   // whose gains and rules are in force
+    typename HeaterPid::Gains baseGains{Gains};   // the tunables', before the cartridge's factors
 
     Centi         lastTempVal{};
     std::uint16_t lastCurrentVal{};   // summed counts
@@ -49,13 +55,13 @@ struct Temp {
     HeaterPid                  pid{Gains};
     typename Clock::time_point lastPidAt{};
     bool                       heaterOn{false};
-    bool                       tip1Sleep{false};
-    bool                       tip1Remove{false};
+    bool                       tipSleep{false};
+    bool                       tipRemove{false};
 
     /// Set by the main loop (Application: the transformer too hot): the interrupt switches the heater on while clear only.
     std::atomic<bool> inhibited{false};
     /// The reading or the current did not answer the heating (TipGuard.hpp): the heater held off - until a power
-    /// cycle, or for Er4/Er7/Er10 until the cause is gone.
+    /// cycle, or for Er4/Er7/Er10/Er11 until the cause is gone.
     TipGuard<typename Clock::time_point> guard{};
     /// Crossings at which the heater was still on because the half-cycle timer's switch-off had not come
     /// (beforeCrossing): the conversion's interrupt switched it off there.
@@ -77,6 +83,12 @@ struct Temp {
         Kvasir::criticalSection([&] { calibration = c; });
     }
 
+    /// Tweezers' second arm.
+    struct ArmB {
+        Centi                   reading{};
+        Protocol::HalfCycles100 pidOut{};
+    };
+
     /// What the tip conversions since the last take() came to (remote/Remote.hpp's Telemetry).
     struct Window {
         Centi         sum{};   // 255 conversions at most: 255 * 731 °C fits
@@ -92,6 +104,16 @@ struct Temp {
         std::uint16_t           rawCurrent{};
         Protocol::HalfCycles100 pidOut{};
         Centi                   setPoint{};
+        std::optional<ArmB>     armB{};
+
+        /// The heated half-cycles' peak currents: [0] the one tip or arm A, [1] arm B.
+        struct Heat {
+            typename TipGuard<typename Clock::time_point>::MilliAmps sum{};
+            std::uint8_t                                             halfCycles{};
+            bool clipped{};   // one of them at the ADC's end: more than it says
+        };
+
+        std::array<Heat, 2> heat{};
     };
 
     Window window{};
@@ -106,7 +128,17 @@ struct Temp {
               static_cast<std::uint16_t>(std::clamp<std::int32_t>(pid.output(), 0, 1000)),
               Protocol::hundredths};
             w.setPoint = setPoint;
-            window     = Window{};
+            if(arms) {
+                auto const out = [](std::int32_t v) {
+                    return Protocol::HalfCycles100{
+                      static_cast<std::uint16_t>(std::clamp<std::int32_t>(v, 0, 1000)),
+                      Protocol::hundredths};
+                };
+                w.pidOut = out(arms->arms[0].out);
+                w.armB   = ArmB{.reading = Tweezers::Scale::real(arms->arms[1].reading),
+                                .pidOut  = out(arms->arms[1].out)};
+            }
+            window = Window{};
             return w;
         });
     }
@@ -115,9 +147,194 @@ struct Temp {
     /// as after a reset, so no stale integral or derivative of the old gains drives the heater.
     void setGains(typename HeaterPid::Gains const& g) {
         Kvasir::criticalSection([&] {
-            pid.setGains(g);
+            baseGains = g;
+            pid.setGains(Cartridge::gainsFor(baseGains, cartridge.type));
             pid.reset();
+            if(arms) { arms->setGains(g); }
         });
+    }
+
+    /// cartridge.type changed: its gains and guard rules, the loop starts again from P. Its voltage follows at the next
+    /// zero crossing with the heater off (adcCallback).
+    void cartridgeChanged() {
+        if(Cartridge::sameProfile(appliedType, cartridge.type)) { return; }
+        appliedType = cartridge.type;
+        pid.setGains(Cartridge::gainsFor(baseGains, cartridge.type));
+        pid.reset();
+        lastOut = 0;
+        frame.reset();   // the rest of the frame was asked for at another power
+        guard.cartridge(cartridge.type);
+    }
+
+    /// Whatever casts a doubt on the cartridge: unknown again, back to 24 V.
+    void dropCartridge() {
+        if(!cartridge.drop()) { return; }
+        others.doubt();
+        cartridgeChanged();
+    }
+
+    /// A tool in another connector (SecondTool.hpp): looked for in a frame of its own, no heat before a clean look.
+    SecondTool others{};
+
+    /// The look is broken off: the heated connector's thermocouple back on the amplifier.
+    void endLook() {
+        others.breakOff();
+        if(!frame.looking) { return; }
+        frame.looking = false;
+        writeOutputs(Protocol::tcSwitches | Protocol::tipSwitches, idle);
+    }
+
+    /// What the main loop tells the remote about the tools (HeatedSocket.hpp debounces the heated connector's).
+    struct ToolsNow {
+        SecondTool          others;
+        Cartridge::Selector cartridge;
+        bool
+          openA;   ///< the one tip's or arm A's input: nothing connected (Er10, its reading jumps)
+        bool         openB;
+        bool         on48;
+        J9Tool::Kind kind;   ///< selection 4: what its readings say is in J9
+    };
+
+    ToolsNow toolsNow() {
+        return Kvasir::criticalSection([&] {
+            bool const noTip = arms && arms->emptyHandle();
+            return ToolsNow{
+              .others    = arms ? arms->others : others,
+              .cartridge = cartridge,
+              .openA     = noTip || SecondTool::heatedOf(guard) == SecondTool::Heated::open,
+              .openB
+              = noTip
+             || (arms && SecondTool::heatedOf(arms->arms[1].guard) == SecondTool::Heated::open),
+              .on48 = !arms && cartridge.on48(),
+              .kind = arms ? arms->kind() : J9Tool::Kind::unknown};
+        });
+    }
+
+    /// The last look (main loop: the log).
+    SecondTool othersNow() {
+        return Kvasir::criticalSection([&] { return arms ? arms->others : others; });
+    }
+
+    // -- tweezers (selection 4): both arms in place of frame and others above; arm A's loop and guard are pid and guard ------------
+    using Arms = Tweezers::Pair<HeaterPid, typename Clock::time_point>;
+    std::optional<Arms>          arms{};         // while they are selected
+    std::optional<Tweezers::Arm> heatingArm{};   // whose half-cycle heats now
+    bool sensing{false};   // the holder's pulse is on since this half-cycle's peak
+
+    /// The guard's fault, whichever loop runs.
+    [[nodiscard]] TipFault fault() const { return arms ? arms->fault() : guard.fault(); }
+
+    [[nodiscard]] bool latched() const { return latches(fault()); }
+
+    /// The guard that has the fault (tweezers: arm A's without one).
+    [[nodiscard]] TipGuard<typename Clock::time_point> const& faultGuard() const {
+        if(!arms) { return guard; }
+        auto const& a = arms->arms[0].guard;
+        auto const& b = arms->arms[1].guard;
+        return b.fault() != TipFault::none && b.fault() == arms->fault() ? b : a;
+    }
+
+    /// Both arms for the log (main loop); nothing without tweezers.
+    struct ArmsNow {
+        Centi         a;
+        Centi         b;
+        std::int32_t  outA;   // per mille of an arm's share
+        std::int32_t  outB;
+        std::uint32_t wrongHalfWaves;
+    };
+
+    /// The tweezers' last whole frame when it is not the one numbered `seen` (main loop).
+    std::optional<typename Arms::Trace> armsFrame(std::uint8_t seen) {
+        return Kvasir::criticalSection([&]() -> std::optional<typename Arms::Trace> {
+            if(!arms || arms->lastFrame().number == seen) { return std::nullopt; }
+            return arms->lastFrame();
+        });
+    }
+
+    /// Tweezers' sensors asked (PulseResponse.hpp), per arm: how often since they were plugged in, and the last answer.
+    struct ArmsSensors {
+        std::array<std::uint32_t, 2> tests{};
+        std::array<Centi, 2>         last{};
+    };
+
+    [[nodiscard]] ArmsSensors armsSensors() const {
+        return Kvasir::criticalSection([&] {
+            if(!arms) { return ArmsSensors{}; }
+            auto const& a = arms->arms[0].sensor;
+            auto const& b = arms->arms[1].sensor;
+            return ArmsSensors{
+              .tests = {a.tests(), b.tests()},
+              .last  = { a.last(),  b.last()}
+            };
+        });
+    }
+
+    std::optional<ArmsNow> armsNow() {
+        return Kvasir::criticalSection([&]() -> std::optional<ArmsNow> {
+            if(!arms) { return std::nullopt; }
+            auto const& [a, b] = arms->arms;
+            return ArmsNow{.a              = Tweezers::Scale::real(a.reading),
+                           .b              = Tweezers::Scale::real(b.reading),
+                           .outA           = a.out,
+                           .outB           = b.out,
+                           .wrongHalfWaves = arms->wrongHalfWaves};
+        });
+    }
+
+    /// One tip in J9 (selection 3), pulled or out of its handle: what comes back may be tweezers, which that loop would heat as
+    /// one tip. Asked every main-loop turn; the guard holds the heater for 3 s after a pull.
+    [[nodiscard]] bool askJ9Again() {
+        if(channel != 3 || forcing() || latched()) { return false; }
+        bool const open = Kvasir::criticalSection(
+          [&] { return SecondTool::heatedOf(guard) == SecondTool::Heated::open; });
+        return j9Watch.askAgain(Clock::now(), open, tipRemove);
+    }
+
+    J9Watch<typename Clock::time_point> j9Watch{};   // main loop only
+
+    /// The connector the loop heats and reads (remote/Outputs.hpp), and what its outputs are while it does not heat.
+    std::uint8_t  channel{1};
+    std::uint16_t idle{Protocol::idleOutputs(1)};
+
+    /// Main loop: another connector, with the heater off. Every tip switch opens before the new one closes, the windings
+    /// go to 24 V and the cartridge there has to be named again; the loop and the guard's windows start over. Not once
+    /// the guard latched: the safe state stays.
+    void setChannel(std::uint8_t c) {
+        Kvasir::criticalSection([&] {
+            if(c == channel || latched()) { return; }
+            apply(HW::heat<false>());
+            apply(clear(HW::Pin::select_24_48{}));
+            heaterOn = false;
+            dropForce();
+            endLook();
+            frame.reset();
+            others.forget();
+            pid.reset();
+            lastOut   = 0;
+            cartridge = Cartridge::Selector{};
+            cartridgeChanged();
+            guard.cartridge(cartridge.type);
+            if(Protocol::connector(c) != Protocol::connector(channel)) {
+                tipSleep  = false;
+                tipRemove = false;
+            }
+            channel = c;
+            idle    = Protocol::idleOutputs(c);
+            writeOutputs(Protocol::tipSwitches | Protocol::tcSwitches, 0);
+            writeOutputs(Protocol::tipSwitches | Protocol::tcSwitches, idle);
+            heatingArm.reset();
+            arms.reset();
+            pid.setGains(
+              Cartridge::gainsFor(baseGains, cartridge.type));   // tweezers had their own
+            if(c == Protocol::tweezers) { arms.emplace(pid, guard, baseGains); }
+            haveTempRawVal = false;   // no mean over two connectors
+            j9Watch.selected(Clock::now());
+        });
+    }
+
+    /// The cartridge for the log (main loop).
+    Cartridge::Selector cartridgeNow() {
+        return Kvasir::criticalSection([&] { return cartridge; });
     }
 
     // -- the heater's 1 Hz report (main.cpp's metrics) -----------------------------------------------------------------
@@ -147,12 +364,14 @@ struct Temp {
         std::uint16_t peaks;   ///< heated current conversions
         MilliAmps     peakSum;
         MilliAmps     peakMax;
-        std::int32_t  currentZero;   ///< the current sensor's zero, ADC counts (the 16-bit scale)
+        /// The heated ones' per mains polarity, [0] positive, signed: a diode in the tool's lead (tweezers) shows as one without
+        std::array<typename Guard::OffCurrent, 2> onCurrent;
+        std::int32_t currentZero;   ///< the current sensor's zero, ADC counts (the 16-bit scale)
         typename Guard::Charge
           noRiseOwed;   ///< Er2 / Er5: the heat owed an answer, and the rise seen
         typename Guard::Charge unreachedOwed;
         Centi                  riseSeen;
-        bool ptcSeen;   ///< the heater's PTC seen: the current trusted (TipGuard Er2)
+        std::uint32_t          sensorTests;   ///< begun since the boot (TipGuard Er2/Er5/Er6)
         /// The unheated half-cycles' current, [0] positive and [1] negative mains polarity: a switch that does not
         /// open, and which of its two MOSFETs (plans/jbc_stuck_switch)
         std::array<typename Guard::OffCurrent, 2> offCurrent;
@@ -165,32 +384,38 @@ struct Temp {
     std::uint16_t                             stuckForced_{};
     std::int32_t                              heatedNet_{};
     std::uint16_t                             peaks_{};
+    std::array<typename Guard::OffCurrent, 2> heatedCurrent_{};
     MilliAmps                                 peakSum_{};
     MilliAmps                                 peakMax_{};
 
     HeaterReport takeHeaterReport() {
         return Kvasir::criticalSection([&] {
+            // tweezers: arm A's; arm B's temperature and output are in armsNow()
+            auto const&        loop = arms ? arms->arms[0].pid : pid;
+            auto&              g    = arms ? arms->arms[0].guard : guard;
             HeaterReport const r{
-              .p             = Duty{pid.proportional(), mp_units::per_mille},
-              .i             = Duty{    pid.integral(), mp_units::per_mille},
-              .d             = Duty{  pid.derivative(), mp_units::per_mille},
-              .out           = Duty{      pid.output(), mp_units::per_mille},
+              .p             = Duty{loop.proportional(), mp_units::per_mille},
+              .i             = Duty{    loop.integral(), mp_units::per_mille},
+              .d             = Duty{  loop.derivative(), mp_units::per_mille},
+              .out           = Duty{      loop.output(), mp_units::per_mille},
               .positive      = heatedPositive_,
               .negative      = heatedNegative_,
               .net           = heatedNet_,
               .peaks         = peaks_,
               .peakSum       = peakSum_,
               .peakMax       = peakMax_,
-              .currentZero   = guard.currentZero(),
-              .noRiseOwed    = guard.noRiseOwed(),
-              .unreachedOwed = guard.unreachedOwed(),
-              .riseSeen      = guard.riseSeen(),
-              .ptcSeen       = guard.ptcSeen(),
-              .offCurrent    = guard.takeOffCurrent()
+              .onCurrent     = heatedCurrent_,
+              .currentZero   = g.currentZero(),
+              .noRiseOwed    = g.noRiseOwed(),
+              .unreachedOwed = g.unreachedOwed(),
+              .riseSeen      = g.riseSeen(),
+              .sensorTests   = g.sensorTests(),
+              .offCurrent    = g.takeOffCurrent()
             };
             heatedPositive_ = 0;
             heatedNegative_ = 0;
             peaks_          = 0;
+            heatedCurrent_  = {};
             peakSum_        = MilliAmps{};
             peakMax_        = MilliAmps{};
             lastOffCurrent_ = r.offCurrent;
@@ -212,12 +437,10 @@ struct Temp {
 
     [[nodiscard]] std::uint16_t stuckForced() const { return stuckForced_; }
 
-    /// Heating allowed now: not held by the transformer limit or the tip guard (Er4/Er7/Er10 or a latch).
+    /// Heating allowed now: not held by the transformer limit or the tip guard (Er4/Er7/Er10/Er11 or a latch).
     [[nodiscard]] bool heatAllowed() const {
         return !inhibited.load(std::memory_order_relaxed) && guard.fault() == TipFault::none;
     }
-
-    using HeaterPin = HW::Pin::Tip1Sw;
 
     // -- the half-cycle timer (HalfCycleTimer.hpp): the peak's current conversion and the switch-off, from TC4 -------
     using Timer = HalfCycleTimer<Evsys>;
@@ -298,21 +521,24 @@ struct Temp {
           typename Timer::Ticks{Timer::count()});
     }
 
-    /// Compare 0, the half-cycle's peak: the current conversion and the sleep/remove sensing (it reads them back in
-    /// the conversion's interrupt). Nothing when this half-cycle had no tip conversion.
+    /// Compare 0, the half-cycle's peak: the current conversion and, once a frame, the sleep/remove sensing (it reads
+    /// them back in the conversion's interrupt). Nothing when this half-cycle had no tip conversion.
     void atPeak() {
         if(s != State::waitCurrentStart) { return; }
         s                = State::waitCurrent;
         currentStartedAt = Clock::now();
         apply(write(regs::INPUTCTRL::MUXPOSValC::pin3));
         apply(regs::SWTRIG::overrideDefaults(set(regs::SWTRIG::start)));
-        enableTipPositionMeasurement();
+        sensing = arms ? !forcing() && arms->frame.senseHolder() : frame.senseHolder();
+        if(sensing) { enableTipPositionMeasurement(); }
     }
 
     /// Compare 1, offBeforeCrossing ahead of the next crossing: the heater off whatever the state (forced pins stay
     /// as forced). A current conversion still on its way finishes first (its interrupt moves the state on; the next
     /// crossing's conversion then switches off and starts over: the late switch-off below).
     void beforeCrossing() {
+        // a forced heat that ran out ends here, not at the peak of its current
+        if(forcing() && heaterOn && Clock::now() >= forcedUntil) { releaseForce(); }
         switchOff();
         offAtTicks_ = Timer::count();
         offFired_   = true;
@@ -387,12 +613,22 @@ struct Temp {
         return (forcedMask.load(std::memory_order_relaxed) & bit) != 0;
     }
 
-    /// Tip 1's heater circuit closed by the force: the common switch forced on (the loop holds it off otherwise) and
-    /// tip 1's switch on (forced, or as the station keeps it).
+    /// A tip's heater circuit closed by the force: the common switch forced on (the loop holds it off otherwise) and a
+    /// tip switch on (forced, or as the station keeps it).
     [[nodiscard]] bool forcedHeat() const {
-        bool const com  = isForced(Protocol::tipComSw) && (forcedValues & Protocol::tipComSw) != 0;
-        bool const tip1 = !isForced(Protocol::tip1Sw) || (forcedValues & Protocol::tip1Sw) != 0;
-        return com && tip1;
+        return closesHeater(forcedMask.load(std::memory_order_relaxed), forcedValues);
+    }
+
+    [[nodiscard]] bool closesHeater(std::uint16_t mask,
+                                    std::uint16_t values) const {
+        auto const pins = static_cast<std::uint16_t>((idle & ~mask) | (values & mask));
+        return (pins & Protocol::tipComSw) != 0 && (pins & Protocol::tipSwitches) != 0;
+    }
+
+    /// A force the station takes. Tweezers are never heated by one: an arm may have its own half-wave only (Tweezers.hpp).
+    [[nodiscard]] bool forceable(std::uint16_t mask,
+                                 std::uint16_t values) const {
+        return !arms || !closesHeater(mask, values);
     }
 
     /// `mask` driven to `values` until `until` (mask 0: release). Not once the tip guard latched: the safe state stays.
@@ -400,14 +636,20 @@ struct Temp {
                std::uint16_t              values,
                typename Clock::time_point until) {
         Kvasir::criticalSection([&] {
-            if(guard.latched()) {
+            if(latched()) {
                 dropForce();
                 return;
             }
             auto const was = forcedMask.load(std::memory_order_relaxed);
             if(mask == 0 && was == 0) { return; }   // nothing to release: the loop's burst goes on
-            writeOutputs(static_cast<std::uint16_t>(was & ~mask),
-                         Protocol::idleOutputs);   // released ones
+            endLook();
+            others.doubt();
+            if(arms) {
+                arms->restart();
+                heatingArm.reset();
+                writeOutputs(Protocol::tcSwitches | Protocol::tipSwitches, idle);
+            }
+            writeOutputs(static_cast<std::uint16_t>(was & ~mask), idle);   // released ones
             forcedValues = static_cast<std::uint16_t>(values & mask);
             forcedUntil  = until;
             forcedMask.store(mask, std::memory_order_relaxed);
@@ -415,7 +657,10 @@ struct Temp {
             writeOutputs(static_cast<std::uint16_t>(Protocol::tipComSw & ~mask), 0);
             apply(clear(HW::Pin::b10{}));
             writeOutputs(mask, forcedValues);
-            delivery.reset();
+            frame.reset();
+            // the bench drives the windings now: unforced they are at 24 V
+            dropCartridge();
+            if((mask & Protocol::select48V) == 0) { apply(clear(HW::Pin::select_24_48{})); }
             heaterOn   = forcedHeat();
             heaterOnAt = Clock::now();
         });
@@ -423,6 +668,10 @@ struct Temp {
 
     /// Every forced output back to the station's own level; the loop heats again from its next PID update.
     void releaseForce() { force(0, 0, {}); }
+
+    /// How long a forced heat may wait for the end of its half-cycle: two of 50 Hz.
+    static constexpr typename Clock::duration forcedHeatOverrun{
+      std::chrono::duration_cast<typename Clock::duration>(std::chrono::milliseconds{20})};
 
     /// The force forgotten without touching a pin: before the safe state, which sets every pin itself.
     void dropForce() {
@@ -435,17 +684,41 @@ struct Temp {
         if(forcing() || inhibited.load(std::memory_order_relaxed) || !guard.mayHeat(now)) {
             return;
         }
-        apply(HW::heat<true>(), set(HeaterPin{}));
+        writeOutputs(Protocol::tipSwitches, Protocol::tipSwitchNow(channel, frame.senseHolder()));
+        apply(HW::heat<true>());
+        heaterOn   = true;
+        heaterOnAt = now;
+    }
+
+    static constexpr std::uint16_t switchOf(Tweezers::Arm arm) {
+        return arm == Tweezers::Arm::a ? Protocol::tipSwitch(Protocol::tweezers)
+                                       : Protocol::armBSwitch;
+    }
+
+    /// The tip switch closed while nothing heats: that of whatever is being read.
+    static std::uint16_t atRest(Arms const& both) {
+        auto const other = both.scanned();
+        return other ? Protocol::tipSwitch(*other) : switchOf(both.resting());
+    }
+
+    /// The half-cycle of one arm of tweezers: its tip switch in place of arm A's until the switch-off. Tweezers::Pair has asked
+    /// the guards and the transformer limit.
+    void switchOnArm(Tweezers::Arm              arm,
+                     typename Clock::time_point now) {
+        writeOutputs(Protocol::tipSwitches, switchOf(arm));
+        apply(HW::heat<true>());
+        heatingArm = arm;
         heaterOn   = true;
         heaterOnAt = now;
     }
 
     /// Once the tip guard latched: every heater and tip switch off (the safe state every fatal path and the 1 h exit
     /// run), and no later switch-off selects the tip again; switchOn() refuses from then on - a ForceOutputs ends there
-    /// too. A fault that clears by itself (Er4, Er7, Er10) keeps the tip selected: its recovery needs the thermocouple
+    /// too. A fault that clears by itself (Er4, Er7, Er10, Er11) keeps the tip selected: its recovery needs the thermocouple
     /// and the current. While outputs are forced, only the unforced ones of the heater circuit are switched off.
     void switchOff() {
-        if(guard.latched()) {
+        heatingArm.reset();
+        if(latched()) {
             dropForce();
             HW::PinConfig::safeState();
             heaterOn = false;
@@ -453,21 +726,140 @@ struct Temp {
         }
         if(forcing()) {
             auto const mine
-              = static_cast<std::uint16_t>((Protocol::tipComSw | Protocol::tip1Sw)
+              = static_cast<std::uint16_t>((Protocol::tipComSw | Protocol::tipSwitches)
                                            & ~forcedMask.load(std::memory_order_relaxed));
-            writeOutputs(mine, Protocol::idleOutputs);
+            writeOutputs(mine, idle);
             apply(clear(HW::Pin::b10{}));
             heaterOn = forcedHeat();
             return;
         }
-        apply(HW::heat<false>(), set(HeaterPin{}));
+        apply(HW::heat<false>());
+        writeOutputs(Protocol::tipSwitches, arms ? atRest(*arms) : others.atRest(channel));
         heaterOn = false;
     }
 
     /// A tip guard fault, just now: off at once, from the ADC interrupt - not when the main loop comes round.
     void tripOff() {
+        endLook();
         switchOff();
-        delivery.reset();
+        frame.reset();
+    }
+
+    /// The sum of 16 samples this close to its end (65520) holds clipped ones: 0.07 A below it.
+    static constexpr std::uint16_t currentAtTheEnd{65'400};
+
+    /// A heated half-cycle's current for the Telemetry and the 1 Hz report, `amps` its size, `val` the conversion.
+    void notePeak(std::size_t   arm,
+                  MilliAmps     amps,
+                  std::uint16_t val,
+                  std::int32_t  zero) {
+        auto& w = window.heat[arm];
+        if(w.halfCycles != 0xFF) {
+            w.sum += amps;
+            ++w.halfCycles;
+            w.clipped = w.clipped || val >= currentAtTheEnd;
+        }
+        ++peaks_;
+        peakSum_ += amps;
+        peakMax_           = std::max(peakMax_, amps);
+        auto&      h       = heatedCurrent_[ZCD::edge ? 0 : 1];
+        auto const flowing = val < zero ? -amps : amps;
+        ++h.samples;
+        h.sum += flowing;
+        if(amps > std::max(h.extreme, -h.extreme)) { h.extreme = flowing; }
+    }
+
+    /// A heated half-cycle for the 1 Hz report.
+    void countHeated(bool positive) {
+        if(positive) {
+            ++heatedPositive_;
+            ++heatedNet_;
+        } else {
+            ++heatedNegative_;
+            --heatedNet_;
+        }
+    }
+
+    /// A crossing's conversion with tweezers selected (Tweezers.hpp): arm A's temperature is the reading everything else shows.
+    void armsConversion(Arms&                      both,
+                        typename Clock::time_point now,
+                        std::uint16_t              val) {
+        lastTipAt_          = now;
+        s                   = State::waitCurrentStart;
+        bool const positive = ZCD::edge;
+        bool       own      = true;
+        if(forcing()) {
+            // the bench drives the switches, no heat (forceable()): the reading is whatever it put on the amplifier
+            lastTempVal = TipReading::temperature(val, calibration);
+        } else {
+            auto const arm = both.crossing(now,
+                                           val,
+                                           calibration,
+                                           Tweezers::Scale::read(setPoint),
+                                           positive,
+                                           !inhibited.load(std::memory_order_relaxed),
+                                           tipRemove);
+            if(arm) {
+                switchOnArm(*arm, now);
+                countHeated(positive);
+            } else if(latched()) {
+                switchOff();   // the safe state
+            }
+            own         = both.frame.slot == 0;
+            lastTempVal = Tweezers::Scale::real(both.arms[0].reading);
+        }
+        newTemp.store(true, std::memory_order::relaxed);
+
+        if(own) { window.rawTemp = val; }
+        if(window.samples == 0) {
+            window.min        = lastTempVal;
+            window.max        = lastTempVal;
+            window.rawTempMin = val;
+            window.rawTempMax = val;
+        }
+        if(window.samples == 0xFF) { return; }
+        window.min = std::min(window.min, lastTempVal);
+        window.max = std::max(window.max, lastTempVal);
+        window.sum += lastTempVal;
+        ++window.samples;
+        if(heaterOn) { ++window.heated; }
+    }
+
+    /// The peak's current conversion with tweezers selected.
+    void armsCurrent(Arms&                      both,
+                     typename Clock::time_point now,
+                     std::uint16_t              val) {
+        lastCurrentVal    = val;
+        window.rawCurrent = val;
+        auto const arm    = heatingArm;
+        if(both.current(now, val, arm, ZCD::edge)) {
+            if(fault() == TipFault::stuckOn) {
+                stuckOutputs_ = outputLevels();
+                stuckForced_  = forcedMask.load(std::memory_order_relaxed);
+            }
+            switchOff();
+        }
+        if(arm) {
+            auto const a = both.side(*arm).guard.lastHeatedCurrent();
+            notePeak(Tweezers::index(*arm), a, val, both.side(*arm).guard.currentZero());
+        }
+        s = State::waitHeaterTurnOff;
+        apply(write(regs::INPUTCTRL::MUXPOSValC::pin2));
+        if(sensing) { measureAndDisableTipPosition(); }
+        if(forcing() || latched()) { return; }
+        writeOutputs(Protocol::tcSwitches, selectOf(both.changeover()));
+        // the switch follows the thermocouple, never under current
+        if(!heaterOn) { writeOutputs(Protocol::tipSwitches, atRest(both)); }
+    }
+
+    static constexpr std::uint16_t selectOf(Tweezers::Input i) {
+        switch(i) {
+        case Tweezers::Input::armB:     return Protocol::armBSelect;
+        case Tweezers::Input::channel1: return Protocol::tcSelect(1);
+        case Tweezers::Input::channel2: return Protocol::tcSelect(2);
+        case Tweezers::Input::armA:     break;
+        }
+        return Protocol::tcSelect(Protocol::tweezers);
     }
 
     void adcCallback() {
@@ -477,81 +869,129 @@ struct Temp {
         auto const now = Clock::now();
         ++conversions;
 
-        if(s == State::waitTemp) {
+        if(arms && s == State::waitTemp) {
+            armsConversion(*arms, now, val);
+        } else if(arms && s == State::waitCurrent) {
+            armsCurrent(*arms, now, val);
+        } else if(s == State::waitTemp) {
             lastTipAt_           = now;
             Centi const tempVal  = TipReading::temperature(val, calibration);
             Centi const previous = haveTempRawVal ? lastTempRawVal : tempVal;
-            lastTempVal          = TipReading::mean(tempVal, previous);
-            haveTempRawVal       = true;
+            frame.crossing();
+            // forced outputs may heat without a break: every conversion counts there, as good as it is
+            bool const counts = forcing() || (frame.clear() && !others.scanning());
+            // in a look every reading but the first is another connector's
+            bool const own = !frame.looking || (frame.reading() && !others.scanning());
+            if(counts) {
+                lastTempVal    = TipReading::mean(tempVal, previous);
+                lastTempRawVal = tempVal;
+            }
+            haveTempRawVal = true;
             newTemp.store(true, std::memory_order::relaxed);
-            lastTempRawVal = tempVal;
-            s              = State::waitCurrentStart;
+            s = State::waitCurrentStart;
 
             // this half-cycle's mains polarity: the zero-cross interrupt toggles it at every edge (it runs long before
             // the ~0.43 ms conversion ends)
             bool const   positive = ZCD::edge;
             std::int32_t out{};
+            // 24 / 48 V only here, near the crossing and with the common switch open since the last half-cycle
+            if(!forcing() && cartridge.crossing(heaterOn)) {
+                if(cartridge.on48()) {
+                    apply(set(HW::Pin::select_24_48{}));
+                } else {
+                    apply(clear(HW::Pin::select_24_48{}));
+                }
+            }
             if(forcing()) {
-                // the bench drives the switches (ForceOutputs): no PID, no delivery; the guard below judges the forced
+                // the bench drives the switches (ForceOutputs): no PID, no frame of heat; the guard below judges the forced
                 // heater circuit
-                delivery.reset();
+                frame.reset();
+                lastOut  = 0;
                 heaterOn = forcedHeat();
             } else {
-                // every half-cycle, in integers (ApplicationConfig.hpp HeaterPid): 0.01 °C in, per mille of full power
+                // once a frame, in integers (ApplicationConfig.hpp HeaterPid): 0.01 °C in, per mille of full power
                 // out; dt from the 48 MHz ticks to ms is a shift and a 32-bit division (the Pid's duration overload)
-                out       = pid.update(TipReading::count(setPoint),
-                                       TipReading::count(lastTempVal),
-                                       now - lastPidAt);
-                lastPidAt = now;
-                if(delivery.due(out, positive)) { switchOn(now); }
+                if(frame.reading()) {
+                    lastOut   = pid.update(TipReading::count(setPoint),
+                                           TipReading::count(lastTempVal),
+                                           now - lastPidAt);
+                    lastPidAt = now;
+                    // an open input (Er10) plans no heat: the fault can clear within this frame, and a frame between two
+                    // scans is no look at the others
+                    frame.begin(guard.fault() == TipFault::jumping ? 0 : lastOut);
+                    frame.looking = !guard.latched()
+                                 && others.begin(channel,
+                                                 lastOut > 0,
+                                                 guard.fault() == TipFault::secondTool,
+                                                 SecondTool::heatedOf(guard));
+                }
+                out = lastOut;
+                // before the heat: never switched under current
+                if(channel == 3 && !frame.looking && !heaterOn && !latched()) {
+                    writeOutputs(Protocol::tipSwitches,
+                                 Protocol::tipSwitchNow(channel, frame.senseHolder()));
+                }
+                if(frame.due(positive) && cartridge.mayHeat()) { switchOn(now); }
                 // held off (the transformer limit, a guard fault): the loop starts from P again once free, no
                 // integral wound up meanwhile
                 if(!heatAllowed()) { pid.reset(); }
             }
 
-            if(guard.conversion(now, val, tempVal, lastTempVal, setPoint, heaterOn, tip1Remove)) {
+            if(counts && guard.conversion(now, val, tempVal, lastTempVal, setPoint, tipRemove)) {
                 tripOff();
             }
-            if(heaterOn) {
-                if(!forcing()) { delivery.heated(positive); }
-                if(positive) {
-                    ++heatedPositive_;
-                    ++heatedNet_;
-                } else {
-                    ++heatedNegative_;
-                    --heatedNet_;
-                }
+            if(frame.looking && others.overdue(channel, frame.slot)) {
+                writeOutputs(Protocol::tcSwitches | Protocol::tipSwitches, idle);
             }
-            // Er1 (a cold reading at full power): full = the PID asks for it and the transformer limit does not hold
-            // it off (a heater held off does not warm the tip either); a forced heater is not the loop's
-            if(guard.powerUpdate(now,
-                                 lastTempVal,
-                                 !forcing() && out > fullPowerAbove
-                                   && !inhibited.load(std::memory_order_relaxed)))
+            if(frame.looking && others.take(channel, frame.slot, val, tempVal)
+               && guard.others(now, others.seen()))
             {
                 tripOff();
             }
+            if(heaterOn) {
+                if(!forcing()) { frame.heated(positive); }
+                countHeated(positive);
+            }
+            // Er1 (a cold reading at full power): full = the PID asks for it and the transformer limit does not hold
+            // it off (a heater held off does not warm the tip either); a forced heater is not the loop's
+            if(counts
+               && guard.powerUpdate(now,
+                                    lastTempVal,
+                                    !forcing() && out > Cartridge::fullPowerAbove(cartridge.type)
+                                      && !inhibited.load(std::memory_order_relaxed)))
+            {
+                tripOff();
+            }
+            if(guard.fault() != TipFault::none || tipRemove) { dropCartridge(); }
+            // out of the handle the others read open whatever is in them
+            if(tipRemove) { others.doubt(); }
 
-            window.rawTemp = val;
+            if(own) { window.rawTemp = val; }
             if(window.samples == 0) {
-                window.min        = lastTempVal;
-                window.max        = lastTempVal;
-                window.rawTempMin = val;
-                window.rawTempMax = val;
+                window.min = lastTempVal;
+                window.max = lastTempVal;
+                window.rawTempMin
+                  = 0xFFFF;   // the first conversion that counts sets both (one in 7 at least does)
+                window.rawTempMax = 0;
                 window.maxStep    = Centi{};
             }
             if(window.samples != 0xFF) {   // nobody took it for 2.5 s: the window stops growing
-                window.min        = std::min(window.min, lastTempVal);
-                window.max        = std::max(window.max, lastTempVal);
-                window.rawTempMin = std::min(window.rawTempMin, val);
-                window.rawTempMax = std::max(window.rawTempMax, val);
-                window.maxStep = std::max(window.maxStep, TipReading::distance(tempVal, previous));
+                window.min = std::min(window.min, lastTempVal);
+                window.max = std::max(window.max, lastTempVal);
+                if(counts) {
+                    window.rawTempMin = std::min(window.rawTempMin, val);
+                    window.rawTempMax = std::max(window.rawTempMax, val);
+                    window.maxStep
+                      = std::max(window.maxStep, TipReading::distance(tempVal, previous));
+                }
                 window.sum += lastTempVal;
                 ++window.samples;
                 if(heaterOn) { ++window.heated; }
             }
             // last in the tip branch: heaterOn is this half-cycle's (the next conversion follows it)
-            stats.tip(tempVal, ZCD::edge, heaterOn, typename Stats::Ticks{Timer::count()});
+            if(own) {
+                stats.tip(tempVal, ZCD::edge, heaterOn, typename Stats::Ticks{Timer::count()});
+            }
         } else if(s == State::waitCurrent) {
             stats.current(
               typename Stats::Ticks{static_cast<std::uint16_t>(Timer::count() - Timer::peak())});
@@ -568,13 +1008,26 @@ struct Temp {
             }
             if(heaterOn) {
                 auto const a = guard.lastHeatedCurrent();
-                ++peaks_;
-                peakSum_ += a;
-                peakMax_ = std::max(peakMax_, a);
+                notePeak(0, a, val, guard.currentZero());
+                if(!forcing() && guard.fault() == TipFault::none && cartridge.peak(a)) {
+                    // not named any more at 48 V: a current no C470 draws, off at once
+                    if(cartridge.type == Cartridge::Type::unknown) { tripOff(); }
+                    cartridgeChanged();
+                }
             }
             s = State::waitHeaterTurnOff;
             apply(write(regs::INPUTCTRL::MUXPOSValC::pin2));
-            measureAndDisableTipPosition();
+            if(sensing) { measureAndDisableTipPosition(); }
+            if(frame.looking) {
+                if(auto const to = others.next(channel, frame.slot)) {
+                    writeOutputs(Protocol::tcSwitches, Protocol::tcSelect(*to));
+                    // the heated connector is empty: the other's own switch, the common one is open in a look
+                    if(others.scanning()) {
+                        writeOutputs(Protocol::tipSwitches, 0);
+                        writeOutputs(Protocol::tipSwitches, others.atRest(channel));
+                    }
+                }
+            }
         } else if(!forcing() && heaterOn && now - heaterOnAt > safetyConfig::lateSwitchOffAfter) {
             // The next zero crossing's conversion with the heater still on: the half-cycle timer's switch-off did
             // not come before it (a half-cycle shorter than the average it was scheduled with, a current conversion
@@ -589,8 +1042,12 @@ struct Temp {
 
     void turn() {
         auto const currentTime = Clock::now();
-        // a ForceOutputs ends by itself, and at once when the transformer is over its limit
-        if(forcing() && (currentTime >= forcedUntil || inhibited.load(std::memory_order_relaxed))) {
+        // a ForceOutputs ends by itself (heating: beforeCrossing(), here if that did not come), and at once when the transformer is over its limit
+        if(forcing()
+           && (currentTime
+                 >= forcedUntil + (heaterOn ? forcedHeatOverrun : typename Clock::duration{})
+               || inhibited.load(std::memory_order_relaxed)))
+        {
             releaseForce();
         }
 
@@ -652,9 +1109,17 @@ struct Temp {
     }
 
     void measureAndDisableTipPosition() {
-        auto const signals = apply(read(HW::Pin::Tip1Sleep{}, HW::Pin::Tip1Remove{}));
-        tip1Sleep          = !(get<0>(signals));
-        tip1Remove         = !(get<1>(signals));
+        auto const sense = [&]<typename Sleep, typename Remove>(Sleep, Remove) {
+            auto const signals = apply(read(Sleep{}, Remove{}));
+            tipSleep           = !(get<0>(signals));
+            tipRemove          = !(get<1>(signals));
+        };
+        sensing = false;
+        switch(Protocol::connector(channel)) {
+        case 3:  sense(HW::Pin::Tip3Sleep{}, HW::Pin::Tip3Remove{}); break;
+        case 2:  sense(HW::Pin::Tip2Sleep{}, HW::Pin::Tip2Remove{}); break;
+        default: sense(HW::Pin::Tip1Sleep{}, HW::Pin::Tip1Remove{}); break;
+        }
         if(!isForced(Protocol::sleepSw)) { apply(clear(HW::Pin::SleepSw{})); }
     }
 

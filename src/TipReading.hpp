@@ -72,39 +72,6 @@ constexpr Centi mean(Centi a,
     return centi((count(a) + count(b)) / 2);
 }
 
-/// The PID's output (0..1000 per mille of full power) as the half-cycles heated: a sigma-delta - each half-cycle adds
-/// the output to what is owed and heats once a whole half-cycle is - steered by the mains polarity, so the heated
-/// half-cycles of each polarity never differ by more than one: a burst that heats an odd count of half-cycles in an
-/// even window (Temp until 2026-11-07) gave the transformer one half-wave of DC every window, 0.46 A at a steady
-/// 450 °C idle (plans/jbc_measurement_control/control.md "Power delivery"). Evenly spread, the pulse waits one
-/// half-cycle when its polarity would push the imbalance past one. Adds and compares.
-struct Delivery {
-    static constexpr std::int32_t whole = 1000;   // one half-cycle of heat, in the output's counts
-
-    std::int32_t owed{whole
-                      / 2};   // half a half-cycle to start with: the pulses round, not truncate
-    std::int8_t  balance{};   // heated positive minus negative half-cycles: -1, 0 or 1
-
-    /// This half-cycle (`positive`: its polarity) with the output `out`: heat it? Then the caller reports heated().
-    constexpr bool due(std::int32_t out,
-                       bool         positive) {
-        owed = std::min(owed + std::clamp(out, std::int32_t{0}, whole), 2 * whole - 1);
-        if(owed < whole) { return false; }
-        auto const after = balance + (positive ? 1 : -1);
-        return after >= -1
-            && after <= 1;   // the other polarity next: the debt waits one half-cycle
-    }
-
-    /// The half-cycle due() asked for has really been heated (not refused by the guard or the transformer limit).
-    constexpr void heated(bool positive) {
-        owed -= whole;
-        balance = static_cast<std::int8_t>(balance + (positive ? 1 : -1));
-    }
-
-    /// Nothing owed any more (a trip, a ForceOutputs); the balance stays: it is the transformer's.
-    constexpr void reset() { owed = whole / 2; }
-};
-
 /// Whole degrees as a temperature.
 constexpr Centi degrees(std::int32_t c) { return centi(c * 100); }
 

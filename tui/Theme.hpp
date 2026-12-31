@@ -18,7 +18,7 @@ struct ThemeColour {
     std::string_view colour;
 };
 
-inline constexpr std::array<ThemeColour, 30> theme{
+inline constexpr std::array<ThemeColour, 31> theme{
   {
    // surfaces, the darkest first (uc_log's)
     {"bg", "rgb(18, 20, 25)"},             // the window, under every frame
@@ -52,7 +52,8 @@ inline constexpr std::array<ThemeColour, 30> theme{
    {"ok-fill", "rgb(26, 64, 42)"},
    {"ok-text", "rgb(140, 230, 160)"},
    // the station's own
-    {"hot", "rgb(255, 123, 54)"},       // the tip's line and a hot tip
+    {"hot", "rgb(255, 123, 54)"},       // the tip's line and a hot tip; tweezers: arm A
+    {"arm-b", "rgb(225, 120, 215)"},    // tweezers' arm B
     {"set", "rgb(110, 190, 230)"},      // the setpoint's line
     {"remove", "rgb(163, 113, 247)"},   // the REMOVED state
   }
@@ -158,6 +159,7 @@ inline constexpr char cardLooks[] = R"css(
   .bad { color: var(--bad); font-weight: bold; }
   .hot { color: var(--hot); }
   .set { color: var(--set); }
+  .arm-b { color: var(--arm-b); }
   .label { color: var(--accent); font-weight: bold; }
   .hidden { display: none; }
 )css";
