@@ -71,3 +71,7 @@ It speaks `src/remote/Protocol.hpp` (aglio frames) over two links at once:
 - SERCOM1's UART on the debug pins, TX PA18 / RX PA19, 115200 8N1: `just tui /dev/ttyUSB0`.
 
 Without a station: `just fake` and `just tui /tmp/jbc_fake.sock`. Tests: `just test`, `just tui-test`.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
