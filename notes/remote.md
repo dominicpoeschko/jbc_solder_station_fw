@@ -14,6 +14,29 @@ adding a contradicting one.
   fault or force - not the ADC's cycle, 2026-11-06 -, at least every 1 s; `uptime` going back = a reset), `Diagnostics` (1 s), `Tunables{values, stored}`, `TipCalibration`, `Ack{seq}`. Settable values and ranges:
   `src/remote/Tunables.hpp` (`Values`, `info<I>()`; a host's editor uses `view(i)`/`rawAt` - counts in the shown unit;
   static_asserts in `Remote.hpp` pin the defaults to `heaterGains`/`TimingConfig.hpp`).
+- **Tunable `channel`** (index 8, 1..4, default 1, 2026-12-29): the one connector that heats. **Follows the tool by itself** (`Remote::followTool`, 10 Hz): the
+  selected connector empty and exactly one other with a tool -> that one; J9 always as 4 first (no heat), which becomes 3 once the readings say "one tip"
+  (src/J9Tool.hpp), and 3 goes back to 4 at every pull. A set to 3 or 4 therefore ends where the tool in J9 says; scripts that `set=8:3` with J9 empty stay at 4. Not
+  while outputs are forced, latched or the changer's signal is there. Every change: heater off, 24 V, cartridge named anew. Stored only by `StoreTunables`.
+- **The front** (`src/remote/Front.hpp`, 2026-12-29): `Status.front` (three characters, points, blink, the LED's look) and `Status.sound` (the last tune);
+  `led=ready show='32.0' sound=ready` in `--dump` (the point behind a digit = the connector). The fake station runs the same `Signals.hpp`. **A changed report needs
+  the new tui**: an old one, still running, does not decode it - restart it after the flash. Tunable `sound` (index 9) changed the stored layout: the first boot after it starts with the defaults.
+- **`Tools`** (2026-12-29, dominic: "wo wurde eine spitze erkannt und welche"): per connector unknown / empty / tool, the readings of the others,
+  arm B, the cartridge's type with the current that named it, 24 or 48 V. Sent on a change, once a second, on `Get`; `tools ...` in `--dump`. The heated
+  connector's state is Er10's, debounced (src/HeatedSocket.hpp); the others' come from the second-tool looks, and with nothing in
+  the heated one from a **scan** (src/SecondTool.hpp): each of the others through its own tip switch and select, common switch open, no heat. Two traps, both green in
+  the tests and blind on the station (2026-12-29): `switchOff()` runs before EVERY crossing and wrote the heated connector's tip switch back, so the
+  scanned one was closed for 5 ms at a time (now `SecondTool::atRest`; see it in the Status `out=` while it scans); and the input keeps showing the state
+  before for up to 0.1 s after a changeover (`station/settle.py`): 200 ms on each. Both others are read every ~0.9 s. A type
+  is known only after heating (3 half-cycles) in the selected connector; tweezers by their diodes, without heat (src/J9Tool.hpp).
+  The scan's trap (found by tip_guard_test): a frame between two scans is no look, and Er10 can clear inside it - such a frame must plan no heat
+  (`frame.begin(0)`), else a cartridge pushed in is heated before the others were looked at.
+- **Stack** (2026-12-29): the static bound counts ADC and TC4 as nesting (same priority, never do): 10612 B - 1112 = 9500 of 9464 linked in sanitize, 808 of
+  them a fault taken at the deepest point. `takeTools` is noinline for that (inlined +64 B); the telemetry block out of line made it worse (its log line then
+  sits a frame deeper). Measure with `kvasir_bench.py stack` after a change here.
+- **Telemetry `current`** (and `armB.current`): the heated half-cycles' mean peak in 100 ms, how many, and `clipped` (at the ADC's end: arm A's
+  13.2 A is a lower bound); `--dump`: `peak=12.10/5`, `peakB=`, `+` = clipped. The power graph is an estimate: nominal 24 / 48 V x peak / sqrt 2.
+  A forced output stops the loop's heating: a switch's effect on the reading WHILE it regulates needs a firmware change, not `force=`.
 - **Storing** (dominic, 2026-10-30: an explicit store): a set is used at once and lives in RAM; `StoreTunables` (tui
   `s`) writes all to the EEPROM emulation (`TempEeeprom`, record `StoredSettings{Remote::Values}`), loaded at boot
   (`Remote::sanitized`: clamped; no valid record = defaults). The solder temperature alone is stored on every change,
@@ -38,6 +61,8 @@ adding a contradicting one.
   (2026-11-07: the real screen headless against the live link - until= a report line, shows= a screen line,
   `click=station@tipComSw` the button on that row; it waits first until the station said everything). Tests: `just
   test` (protocol, handler, model, suspects, pacer, graphs), `just tui-test` (e2e against jbc_fake, ~20 s).
+- **The fake's tools** (2026-12-29): `just fake <sock> tool=2` (1 = J11, 2 = J10, 3 = J9) puts the tool there whatever is selected: Er10 and a
+  found tool until it is selected; `tool=2:C470` one that is named and put on 48 V.
 - **The fake's faults** (2026-11-07, tui/fake_station.cpp): `just fake /tmp/jbc_fake.sock stuck=Q10` (Q9 Q10 Q13 Q14,
   `common`/`tip1` = both FETs; `stuck=Q10,Q14` = the backup fails too) shorts it 1 s after boot - Er9 trips as the
   firmware's (3 unheated half-cycles of one polarity), Diagnostics `stuck` and `offCurrent` filled; `leak=Q9` 0.8 A

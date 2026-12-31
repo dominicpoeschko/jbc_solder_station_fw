@@ -125,7 +125,7 @@ one.
 ## The heater loop (2026-11-07, not yet on a station)
 
 - **The PID every half-cycle, the heat spread evenly with the mains polarities balanced** (Temp::adcCallback,
-  TipReading::Delivery; kp 0.8, ki 1.0, kd 0.1 s, tau 100 ms; plans/jbc_measurement_control/control.md). Until then
+  since 2026-12-29 HeatFrame.hpp; kp 0.8, ki 1.0, kd 0.1 s, tau 100 ms; plans/jbc_measurement_control/control.md). Until then
   every 10 half-cycles with the on-cycles first: an odd count in the even window gave the transformer one half-wave
   of DC every window (0.46 A at a steady 450 °C idle). Simulated: 20 -> 350 °C 6.4 -> 2.6 s, overshoot <= 2.9 °C, no
   droop. Er2/Er5 judge rise for the heat since then (CLAUDE.md "tip guard").
@@ -176,3 +176,63 @@ one.
   - J5 (TIP1_SR): 1 T1_SLEEP, 2 T1_REMOVE.
   - dominic's handle cable has 6 wires. Green is the case: shorting white to it shows "in handle", orange to it
     shows "removed". Blue and the two reds are not yet assigned to J11.2 / J11.3.
+
+## The first heat after the repair (2026-12-29, `J-Link Pro`, C245-126 on J11)
+
+- **SWD only at 2 MHz** (`-DSWD_SPEED=2000`): at the default speed the DPIDR reads wrong (0x0BC13477 for 0x0BC11477) and
+  the printer resets the station again and again (connect under reset). Set in `build/`, with JLINK_PROBE=177003572.
+- **The switches are good**: no heat asked, cartridge in: <= 0.1 A at the peak in both polarities (12 A before the repair).
+  Reading steady, 14-16 °C at room temperature: that is the amplifier's floor (~54 mV out), nothing below ~15 °C over
+  the cold junction shows. Warm fingers cannot test it.
+- **Er6 trips falsely on a real C245**: 12.2 A peak; the reading leaves the floor only 0.5 s after the heat starts, Er6 judges
+  at 0.68 s (7.8 A s). From there ~100 °C within 0.5 s: 70 heated half-cycles (8 A s) ended at ~117 °C.
+- **The reading right after a heated half-cycle is wrong** (4 samples, 62 us after the crossing): against its unheated
+  neighbours +33 °C (sd 59, up to 199) in one polarity, -6 °C (sd 29) in the other; after an unheated half-cycle sd 5-7 °C.
+  Likely the amplifier coming back from overload (12 A over the cartridge's 47 mOhm C1-C3 = 0.57 V at its input).
+  At full power every conversion is such a one: the step to 350 °C ended in Er10 after 0.1 s (195 / 390 °C a polarity).
+  It also feeds the PID wrong pulses: held 117-122 °C at a setpoint of 100.
+- Data, one line a conversion: plans/jbc_measurement_control/data/2026-12-29_first_heat_100_200_350.csv.
+- PA10/PA11 float while the MCU is in reset (no R64/R65 on this board): cartridge out before every flash.
+- A held fault left its refused heat request standing: one half-cycle (12 A) at the release with output 0. Fixed in
+  `HeatFrame::begin` (test in heat_frame_test.cpp).
+- **Samples and pause compared** (same day, one C245, 200 -> 330 °C, one run each; switched at run time by a poked word):
+
+  | | noise after an unheated half-cycle | peak over 330 °C | 320 °C reached |
+  |---|---|---|---|
+  | 64 samples + pause (every 7th half-cycle unheated, only readings after it count) | 1.0 °C RMS | +18 °C | 1.5 s |
+  | 4 samples + pause | 5.2 | +39 | 1.5 s |
+  | 4 samples, no pause | 5.4 | +35 | 1.2 s |
+  | 64 samples, no pause | - | Er10 at once from cold | - |
+
+  Taken: 64 + pause (now HeatFrame.hpp, AdcTiming `samples`). All of them sit 10-20 °C over the setpoint for
+  seconds (the tip cools slowly in air): the PID's tuning is still the simulation's.
+- **The C245's heater has no PTC to speak of**: 12.24 A cold, 11.99 A at 300-350 °C (-2 %). Er2/Er5 tell a joint from a lying
+  sensor by a current falling >= 15 %: never seen here, so always the short budget, 35 A s = ~3.5 s at 12 A - and cold to
+  350 °C alone takes ~35 A s (8-10 °C per A s). Er5 would latch on a normal heat-up; Er6's 8.4 °C per A s is too much too.
+- Data: plans/jbc_measurement_control/data/2026-12-29_ab_samples_pause.csv.
+- **New guard and gains on the station** (same night): 100, 200, 330, 350 °C in steps in open air, the first time at 350 °C, no
+  fault, no sensor test, 0 sanitizer reports. Gains kp 0.4, ki 0.2, kd 0.1 (were 0.8 / 1.0 / 0.1): peak 14 °C over 200 and
+  330 °C, 10 over 350 (18 before); then the reading swings 325..340 °C at 330. Data: .../data/2026-12-29_steps_new_gains.csv
+  (the tui's telemetry, ~10 lines a second: `jbc_tui --dump <sock> until='^never'`, one client at a time).
+- **The swing is the amplifier's memory of the heat**: against the fitted model a reading is off by -5 / -8 / -3 °C in the 1st /
+  2nd / 3rd idle half-cycle after heat in the positive polarity (`ZCD::edge` 1), 0 / +2 / +2 °C after the other one, gone after
+  ~6. So the first heat pulse at the setpoint makes the reading drop and asks for more heat.
+- **Tip temperature against a Hakko 191-212 (type K) on the DMM6500** (same night; hand-held on the sensor, simulated cold
+  junction 23 °C; Hakko: +-5 °C, +-3 °C from 300 °C): station / meter 204/198, 254/248, 304/292, 355/340, 405/388 °C -
+  meter = 0.946 x station +5.4 °C (fits within 3 °C). One run; the second is below.
+  Data: .../data/2026-12-29_hakko_191-212_curve.csv (its last step, 400 -> 300 °C, was cut off by the script: leave it out).
+- **The swing's cause confirmed and removed in the simulation** (same night): the amplifier's memory put into the test's plant gives the
+  station's picture (10 °C swing, 4 °C too hot on average, 10 °C overshoot). Now a reading counts after 3 idle half-cycles, under
+  load after any idle one once 7 went by (since the evening a fixed frame, HeatFrame.hpp), and the gains are kp 0.3, ki 0.05, kd 0.1, tau 0.4 s:
+  the simulated tip swings 2-4 °C, mean within 0.2 °C. Station run owed.
+- **A flash keeps the STORED tunables** (EEPROM): after flashing new default gains the station still had tau 100 ms and the setpoint
+  last used. Set them over the remote, or `defaults store`.
+- **Watching together** (dominic's log and tui, Claude's scripts): `just log sanitize` in one terminal, `just tui
+  build/rtt_log/sanitize/shared.0.sock` in another; tools/duplex_share runs in between (kvasir-bench printer-socket.md).
+- **Second curve, with the settled readings and the new gains** (same night): the station's mean is within 0.5 °C (1.4 at the most) of its
+  setpoint at 200..400 °C; the reading still swings, sd 1.8 °C at 200-250, 2.3 at 300, 4 at 350-400 (3.6 / 3.7 / 5.1 before) -
+  less gained than simulated; the meter moves by 2-5 °C. Station / meter 200/207, 250/251, 300/293, 351/337, 401/383, back at
+  300: 296. The two runs agree at 300-400 °C (a true 350 °C = 364 and 365 on the station), at 200 °C they are 10 °C apart (contact,
+  and the handle's cold junction warms). **Calibration stored** from both: meter = 0.907 x station + 19.9 (`cal=22422@246.7,
+  35875@382.7`; undo: `cal=default`). By its current (10.3 A cold) the cartridge of BOTH curves was the 245-944; the heat-up runs
+  the model and gains come from were the 245-126 (12.2 A). The calibration is not checked on another cartridge yet. Data: .../data/2026-12-29_hakko_191-212_curve_2.csv.
