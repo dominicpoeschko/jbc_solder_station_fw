@@ -62,5 +62,4 @@ jobs:
             - name: Build debug and release (a warning fails)
               run: |
                 cmake -S . -B docker_build -G Ninja -DUSE_FORCE_FETCH=ON
-                cmake --build docker_build --target debug release 2>&1 | tee build.log
-                ! grep -E "warning:" build.log
+                python3 -B /opt/kvasir/tools/fw.py build-all --tree docker_build --ok "debug and release built warning-free" -- debug release
